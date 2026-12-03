@@ -137,7 +137,8 @@ enum {
     BRDY = 0x0100, BEMP = 0x0400, CTRT = 0x0800,
     READ_DATA = 1, READ_STATUS = 2,
     FIFO_TX = 0x20, FIFO_BVAL = 0x8000, FIFO_BCLR = 0x4000, FIFO_FRDY = 0x2000,
-    FIFO_DTLN = 0x0FFF,
+    FIFO_DTLN = 0x0FFF, FIFO_SEL_MASK = 0x0027,       /* ISEL and CURPIPE */
+    EP0_SPIN = 100000,                          /* BEMP polls between packets */
     PID_BUF = 1, PID_STALL = 2, CCPL = 4, PIPE_ACLRM = 0x0200, PIPE_SQCLR = 0x0100,
     CFG_BULK = 0x4000, CFG_TX = 0x0010, DVSQ_ADDRESS = 0x20,
 };
@@ -387,22 +388,43 @@ static void post(void)
     in_next();
 }
 
-static void send_packet(void)
+/* Points CFIFO at the DCP for writing and waits until it takes data, as the
+ * stock helper 0x0C0021C4 does: on the real controller the port switch is not
+ * immediate, and bytes written before FRDY are lost. */
+static int cfifo_tx(void)
+{
+    unsigned i;
+
+    CFIFOSEL = FIFO_TX;
+    for (i = 0; i < 1000 && (CFIFOSEL & FIFO_SEL_MASK) != FIFO_TX; i++)
+        ;
+    for (i = 0; i < 1000 && !(CFIFOCTR & FIFO_FRDY); i++)
+        ;
+    return (CFIFOCTR & FIFO_FRDY) != 0;
+}
+
+/* The next packet of the EP0 IN data stage; 0 if the FIFO did not take it. */
+static int send_packet(void)
 {
     u16 fifo = CFIFOSEL;
-    unsigned end = tx_pos + EP0_PACKET, flags = 0;
+    unsigned end = tx_pos + EP0_PACKET;
+    int ok;
 
     if (end > tx_len)
         end = tx_len;
     /* Stock MIDI/HID activity selects other pipes between EP0 interrupts. */
-    CFIFOSEL = FIFO_TX;
-    if (end - tx_pos < EP0_PACKET)
-        flags = FIFO_BVAL;                      /* a short packet ends the stage */
-    while (tx_pos < end)
-        CFIFO = tx_src[tx_pos++];
-    if (flags)
-        CFIFOCTR = flags;
+    ok = cfifo_tx();
+    if (ok) {
+        int short_packet = end - tx_pos < EP0_PACKET;
+
+        BEMPSTS = (u16)~1u;
+        while (tx_pos < end)
+            CFIFO = tx_src[tx_pos++];
+        if (short_packet)
+            CFIFOCTR = FIFO_BVAL;               /* a short packet ends the stage */
+    }
     CFIFOSEL = fifo;
+    return ok;
 }
 
 static void ep0_release(void)
@@ -413,9 +435,13 @@ static void ep0_release(void)
     tx_active = 0;
 }
 
+/* Sends an EP0 IN data stage. The packets after the first go out here, each
+ * once the last one has left (BEMP), as long as the host keeps reading; the
+ * pipe 0 BEMP interrupt sends any that remain after EP0_SPIN reads. */
 static void ep0_in(const u8 *src, unsigned len)
 {
     u16 fifo = CFIFOSEL;
+    unsigned spin;
 
     saved_bemp = BEMPENB & 1;
     saved_inten = INTENB0 & BEMP;
@@ -423,14 +449,25 @@ static void ep0_in(const u8 *src, unsigned len)
     tx_len = len;
     tx_pos = 0;
     tx_active = 1;
-    CFIFOSEL = FIFO_TX;
-    CFIFOCTR = FIFO_BCLR;
+    if (cfifo_tx())
+        CFIFOCTR = FIFO_BCLR;
     CFIFOSEL = fifo;
     BEMPSTS = (u16)~1u;
     BEMPENB |= 1;
     INTENB0 |= BEMP;
     send_packet();
     DCPCTR = PID_BUF;
+    for (spin = 0; tx_pos < tx_len && spin < EP0_SPIN; spin++) {
+        u16 status = INTSTS0;
+
+        if ((status & VALID) || (status & CTSQ_MASK) != READ_DATA)
+            return;                             /* a new setup, or the host stopped */
+        if (BEMPSTS & 1) {
+            if (!send_packet())
+                return;
+            spin = 0;
+        }
+    }
 }
 
 static void serve_hello(u32 session)

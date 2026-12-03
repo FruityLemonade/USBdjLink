@@ -20,6 +20,8 @@ const LINK_INTERFACE: u8 = 5;
 /// Bulk IN transfers kept queued, one packet each, as the relay delivers them.
 const IN_FLIGHT: usize = 8;
 const OUT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the deck may sit on USB unconfigured before the bridge says so.
+const UNCONFIGURED_WARNING: Duration = Duration::from_secs(8);
 
 pub(crate) struct UsbLink {
     interface: Interface,
@@ -35,6 +37,8 @@ fn detached() -> io::Error {
 fn device_error(error: nusb::Error) -> io::Error {
     match error.kind() {
         nusb::ErrorKind::Disconnected => detached(),
+        // Gone between listing and opening, as while the deck re-enumerates.
+        nusb::ErrorKind::NotFound => io::Error::new(ErrorKind::NotFound, error),
         _ => io::Error::other(error),
     }
 }
@@ -49,7 +53,10 @@ fn bulk_error(error: TransferError) -> io::Error {
 
 /// The bulk IN and OUT endpoints of the link interface, as the deck describes them.
 fn link_endpoints(device: &nusb::Device) -> io::Result<Endpoints> {
-    let config = device.active_configuration()?;
+    // Unconfigured: the host is still enumerating the deck, or gave up on it.
+    let config = device
+        .active_configuration()
+        .map_err(|error| io::Error::new(ErrorKind::WouldBlock, error))?;
     let interface = config
         .interface_alt_settings()
         .find(|i| i.interface_number() == LINK_INTERFACE && i.alternate_setting() == 0)
@@ -105,6 +112,8 @@ impl UsbLink {
     /// The first CDJ-850 on USB, waiting for one to be plugged in.
     pub(crate) fn wait(deadline: Instant, mut on_poll: impl FnMut()) -> io::Result<Self> {
         let mut waiting = false;
+        let mut unconfigured_since: Option<Instant> = None;
+        let mut warned = false;
         loop {
             on_poll();
             let devices = nusb::list_devices()
@@ -119,6 +128,18 @@ impl UsbLink {
                             ErrorKind::NotFound | ErrorKind::ConnectionAborted
                         ) =>
                     {
+                        continue;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        let since = *unconfigured_since.get_or_insert_with(Instant::now);
+                        if !warned && since.elapsed() >= UNCONFIGURED_WARNING {
+                            eprintln!(
+                                "The CDJ-850 is on USB but this computer has not configured it \
+                                 ({error}). Its enumeration failed: replug the cable, and check \
+                                 that the deck runs a usbb_link build with the EP0 FIFO fix."
+                            );
+                            warned = true;
+                        }
                         continue;
                     }
                     Err(error) => return Err(error),
