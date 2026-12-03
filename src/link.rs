@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Serve FAT exports to the `usbb_link` firmware mod over the CDJ-850's rear USB-B port.
+//!
+//! The mod adds a vendor interface (5) with two bulk endpoints to the deck's
+//! configuration. The app says hello with a vendor control IN request on EP0
+//! (`0xc0`/`0x5b`, 64 bytes), which also tells it the endpoints. The deck's block
+//! driver then sends one NBD request at a time on bulk IN, a 28-byte packet followed
+//! by a write's data, and the app sends the NBD simple reply, with a read's data, to
+//! bulk OUT. Writes go to an in-memory overlay, so the export file is never changed.
+//!
+//! Two transports carry it: the emulator's UDP relay, and a real USB cable (nusb).
+use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::hash::BuildHasher;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use crate::usb::UsbLink;
+use crate::usbb::{listen, Relay};
+
+const SECTOR: u64 = 512;
+const REQUEST_MAGIC: u32 = 0x2560_9513;
+const REPLY_MAGIC: u32 = 0x6744_6698;
+const CMD_READ: u16 = 0;
+const CMD_WRITE: u16 = 1;
+const CMD_LIST: u16 = 2;
+const HELLO: [u8; 8] = [0xc0, 0x5b, 0, 0, 0, 0, 64, 0];
+const HELLO_MAGIC: &[u8; 4] = b"UDJL";
+const MAX_DRIVES: usize = 8;
+const NAME_UNITS: usize = 32;
+const DRIVE_BYTES: usize = 4 + NAME_UNITS * 2;
+const LIST_BYTES: usize = 4 + MAX_DRIVES * DRIVE_BYTES;
+const COMPUTER_DRIVE: u8 = 1;
+const LIVE_LIST: u16 = 1;
+const MAX_TRANSFER: u32 = u16::MAX as u32 * SECTOR as u32;
+const EIO: u32 = 5;
+/// Longest pause inside a write's data before the request is asked for again.
+const DATA_GAP: Duration = Duration::from_millis(500);
+
+pub(crate) struct Export {
+    name: String,
+    backing: Backing,
+    /// Byte offset of the FAT partition in the image.
+    base: u64,
+    sectors: u64,
+    overlay: HashMap<u64, [u8; SECTOR as usize]>,
+}
+
+enum Backing {
+    Image(File),
+    #[cfg(target_os = "macos")]
+    Usb(crate::volumes::Volume),
+}
+
+impl Export {
+    fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let mut sector0 = [0; SECTOR as usize];
+        file.read_exact_at(&mut sector0, 0)?;
+        let base = partition_start(&sector0) * SECTOR;
+        if base >= len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "partition starts past the image end",
+            ));
+        }
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => fat_label(&file, base).unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("USB DRIVE")
+                    .to_owned()
+            }),
+        };
+        println!(
+            "Serving {name}: {} sectors of {} (partition at byte {base})",
+            (len - base) / SECTOR,
+            path.display()
+        );
+        Ok(Self {
+            name,
+            backing: Backing::Image(file),
+            base,
+            sectors: (len - base) / SECTOR,
+            overlay: HashMap::new(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn usb(volume: crate::volumes::Volume, name: String, size: u64) -> io::Result<Self> {
+        let mut boot = [0; SECTOR as usize];
+        volume.open()?.read_exact_at(&mut boot, 0)?;
+        if !matches!(boot[0], 0xeb | 0xe9)
+            || u16::from_le_bytes([boot[11], boot[12]]) as u64 != SECTOR
+            || boot[510..] != [0x55, 0xaa]
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected a 512-byte-sector FAT volume",
+            ));
+        }
+        Ok(Self {
+            name,
+            backing: Backing::Usb(volume),
+            base: 0,
+            sectors: size / SECTOR,
+            overlay: HashMap::new(),
+        })
+    }
+
+    fn read(&self, sector: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let raw;
+        let file = match &self.backing {
+            Backing::Image(file) => file,
+            #[cfg(target_os = "macos")]
+            Backing::Usb(volume) => {
+                raw = volume.open()?;
+                &raw
+            }
+        };
+        let width = SECTOR as usize;
+        let mut start = 0;
+        for (i, n) in (sector..).take(buf.len() / width).enumerate() {
+            let Some(data) = self.overlay.get(&n) else {
+                continue;
+            };
+            if start < i {
+                file.read_exact_at(
+                    &mut buf[start * width..i * width],
+                    self.base + (sector + start as u64) * SECTOR,
+                )?;
+            }
+            buf[i * width..(i + 1) * width].copy_from_slice(data);
+            start = i + 1;
+        }
+        if start * width < buf.len() {
+            file.read_exact_at(
+                &mut buf[start * width..],
+                self.base + (sector + start as u64) * SECTOR,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn label_text(bytes: &[u8]) -> Option<String> {
+    let label = String::from_utf8_lossy(bytes);
+    let label = label.trim_matches([' ', '\0']);
+    (!label.is_empty() && label != "NO NAME").then(|| label.to_owned())
+}
+
+fn fat_label(file: &File, base: u64) -> Option<String> {
+    let mut boot = [0; SECTOR as usize];
+    file.read_exact_at(&mut boot, base).ok()?;
+    let word = |offset| u16::from_le_bytes([boot[offset], boot[offset + 1]]) as u64;
+    let long =
+        |offset: usize| u32::from_le_bytes(boot[offset..offset + 4].try_into().unwrap()) as u64;
+    if boot[510..] != [0x55, 0xaa] || word(11) != SECTOR {
+        return None;
+    }
+    let root_entries = word(17);
+    let fat32 = root_entries == 0;
+    let fat_start = word(14);
+    let fat_size = if fat32 { long(36) } else { word(22) };
+    let root_start = fat_start + u64::from(boot[16]) * fat_size;
+    let label_offset = if fat32 { 66 } else { 38 };
+    let boot_label = matches!(boot[label_offset], 0x29)
+        .then(|| label_text(&boot[label_offset + 5..label_offset + 16]))
+        .flatten();
+    let mut cluster = if fat32 { long(44) } else { 0 };
+    let cluster_sectors = u64::from(boot[13]);
+    let mut seen = HashSet::new();
+    let mut sector = [0; SECTOR as usize];
+    loop {
+        let (first, count) = if fat32 {
+            if !(2..0x0fff_fff0).contains(&cluster)
+                || cluster * 4 + 4 > fat_size * SECTOR
+                || !cluster_sectors.is_power_of_two()
+                || !seen.insert(cluster)
+            {
+                break;
+            }
+            (
+                root_start + (cluster - 2) * cluster_sectors,
+                cluster_sectors,
+            )
+        } else {
+            (root_start, (root_entries * 32).div_ceil(SECTOR))
+        };
+        for lba in first..first + count {
+            if file
+                .read_exact_at(&mut sector, base + lba * SECTOR)
+                .is_err()
+            {
+                return boot_label;
+            }
+            for entry in sector.chunks_exact(32) {
+                match entry[0] {
+                    0 => return boot_label,
+                    0xe5 => continue,
+                    _ if entry[11] == 8 => return label_text(&entry[..11]).or(boot_label),
+                    _ => {}
+                }
+            }
+        }
+        if !fat32 {
+            break;
+        }
+        let mut next = [0; 4];
+        if file
+            .read_exact_at(&mut next, base + fat_start * SECTOR + cluster * 4)
+            .is_err()
+        {
+            break;
+        }
+        cluster = u64::from(u32::from_le_bytes(next) & 0x0fff_ffff);
+    }
+    boot_label
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) enum VolumeChange {
+    Mounted(String, Export),
+    Unmounted(String),
+}
+
+struct Drives {
+    exports: BTreeMap<u16, Export>,
+    volumes: HashMap<String, u16>,
+    next_id: Option<u16>,
+    changes: Option<Receiver<VolumeChange>>,
+    live: bool,
+}
+
+impl Drives {
+    fn new(exports: Vec<Export>, changes: Option<Receiver<VolumeChange>>) -> Self {
+        Self {
+            next_id: Some(exports.len() as u16 + 1),
+            exports: (1..).zip(exports).collect(),
+            volumes: HashMap::new(),
+            live: changes.is_some(),
+            changes,
+        }
+    }
+
+    fn remove(&mut self, device: &str) {
+        if let Some(id) = self.volumes.remove(device) {
+            if let Some(export) = self.exports.remove(&id) {
+                println!("USB volume removed: {} ({device})", export.name);
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        while let Some(changes) = &self.changes {
+            match changes.try_recv() {
+                Ok(VolumeChange::Mounted(device, export)) => {
+                    self.remove(&device);
+                    // A stale deck request must never reach a different stick.
+                    let Some(id) = self.next_id else {
+                        eprintln!("USB volume {device}: bridge session ran out of source IDs");
+                        continue;
+                    };
+                    self.next_id = id.checked_add(1);
+                    println!("USB volume available: {} ({device})", export.name);
+                    self.volumes.insert(device, id);
+                    self.exports.insert(id, export);
+                }
+                Ok(VolumeChange::Unmounted(device)) => self.remove(&device),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.changes = None;
+                    for (_, id) in self.volumes.drain() {
+                        self.exports.remove(&id);
+                    }
+                    eprintln!("USB volume detection stopped");
+                }
+            }
+        }
+    }
+}
+
+fn catalogue(drives: &Drives, extended: bool) -> [u8; LIST_BYTES] {
+    let mut list = [0; LIST_BYTES];
+    list[1] = if drives.live { LIVE_LIST as u8 } else { 0 };
+    let visible = drives
+        .exports
+        .iter()
+        .filter(|&(&id, _)| extended || id <= u8::MAX.into())
+        .take(MAX_DRIVES);
+    for (index, (&id, export)) in visible.enumerate() {
+        list[0] += 1;
+        let start = 4 + index * DRIVE_BYTES;
+        list[start] = COMPUTER_DRIVE;
+        let [high, low] = id.to_be_bytes();
+        list[start + 1] = low;
+        list[start + 2] = high;
+        let mut dest = list[start + 4..start + DRIVE_BYTES].chunks_exact_mut(2);
+        for ch in export
+            .name
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+        {
+            if dest.len() < ch.len_utf16() {
+                break;
+            }
+            for word in ch.encode_utf16(&mut [0; 2]) {
+                dest.next().unwrap().copy_from_slice(&word.to_be_bytes());
+            }
+        }
+    }
+    list
+}
+
+/// The first partition's start when sector 0 is an MBR rather than a FAT boot sector.
+fn partition_start(sector0: &[u8]) -> u64 {
+    let boot_sector = matches!(sector0[0], 0xeb | 0xe9) && sector0[11..13] == [0x00, 0x02];
+    if boot_sector || sector0[510..512] != [0x55, 0xaa] {
+        return 0;
+    }
+    u64::from(u32::from_le_bytes(sector0[454..458].try_into().unwrap()))
+}
+
+struct Request {
+    kind: u16,
+    drive: u16,
+    handle: u64,
+    offset: u64,
+    length: u32,
+}
+
+pub(crate) struct Endpoints {
+    pub(crate) bulk_in: u8,
+    pub(crate) bulk_out: u8,
+}
+
+/// What the link needs from the way to the deck.
+///
+/// Errors: `ConnectionAborted` when the deck is gone, `Other` when it stalls the
+/// hello (not ready), `TimedOut` when nothing came, `Interrupted` when the link
+/// must say hello again.
+pub(crate) trait Transport {
+    /// Forget what the deck sent so far, ready for a hello.
+    fn reset(&self) -> io::Result<()>;
+    /// A control IN request on EP0.
+    fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>>;
+    /// After the hello: take bulk IN packets from now on.
+    fn start(&self, endpoints: &Endpoints) -> io::Result<()>;
+    /// The next bulk IN packet.
+    fn bulk_packet(&self, deadline: Instant) -> io::Result<Vec<u8>>;
+    /// A whole reply to the bulk OUT endpoint.
+    fn send(&self, endpoint: u8, data: &[u8]) -> io::Result<()>;
+}
+
+/// Bulk OUT datagram payload: the relay's buffer holds 1024 bytes.
+const CHUNK: usize = 1024;
+
+impl Transport for Relay<'_> {
+    fn reset(&self) -> io::Result<()> {
+        // The relay delivers bulk IN packets whether asked or not; keep the ones
+        // that come during the hello, which makes the deck post its request again.
+        self.watch_bulk_in(0x85);
+        Ok(())
+    }
+
+    fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>> {
+        self.control(setup, &[], deadline)
+    }
+
+    fn start(&self, endpoints: &Endpoints) -> io::Result<()> {
+        if endpoints.bulk_in != 0x85 {
+            self.watch_bulk_in(endpoints.bulk_in);
+        }
+        Ok(())
+    }
+
+    fn bulk_packet(&self, deadline: Instant) -> io::Result<Vec<u8>> {
+        Relay::bulk_packet(self, deadline)
+    }
+
+    fn send(&self, endpoint: u8, data: &[u8]) -> io::Result<()> {
+        // The relay hands the deck one datagram per millisecond tick, in order.
+        for chunk in data.chunks(CHUNK) {
+            Relay::send(self, endpoint, chunk)?;
+        }
+        Ok(())
+    }
+}
+
+fn parse_hello(reply: &[u8]) -> io::Result<(u8, Endpoints)> {
+    match reply {
+        [m0, m1, m2, m3, version @ (1 | 2), bulk_in, bulk_out, ..]
+            if [*m0, *m1, *m2, *m3] == *HELLO_MAGIC
+                && bulk_in & 0x80 != 0
+                && bulk_out & 0x80 == 0 =>
+        {
+            Ok((
+                *version,
+                Endpoints {
+                    bulk_in: *bulk_in,
+                    bulk_out: *bulk_out,
+                },
+            ))
+        }
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "unsupported usbb_link hello",
+        )),
+    }
+}
+
+fn parse_request(packet: &[u8]) -> io::Result<Request> {
+    if packet.len() != 28 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("link request packet of {} bytes", packet.len()),
+        ));
+    }
+    let be32 = |i: usize| u32::from_be_bytes(packet[i..i + 4].try_into().unwrap());
+    let be64 = |i: usize| u64::from_be_bytes(packet[i..i + 8].try_into().unwrap());
+    match be32(0) {
+        REQUEST_MAGIC => Ok(Request {
+            kind: u16::from_be_bytes([packet[6], packet[7]]),
+            drive: u16::from_be_bytes([packet[4], packet[5]]),
+            handle: be64(8),
+            offset: be64(16),
+            length: be32(24),
+        }),
+        magic => Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("unexpected link request magic 0x{magic:08x}"),
+        )),
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    reads: u64,
+    read_bytes: u64,
+    writes: u64,
+    write_bytes: u64,
+    errors: u64,
+    resends: u64,
+}
+
+fn reply(
+    link: &impl Transport,
+    ep: &Endpoints,
+    handle: u64,
+    error: u32,
+    data: &[u8],
+) -> io::Result<()> {
+    let mut stream = Vec::with_capacity(16 + data.len());
+    stream.extend(REPLY_MAGIC.to_be_bytes());
+    stream.extend(error.to_be_bytes());
+    stream.extend(handle.to_be_bytes());
+    stream.extend_from_slice(data);
+    link.send(ep.bulk_out, &stream)
+}
+
+fn serve_request(
+    relay: &impl Transport,
+    ep: &Endpoints,
+    version: u8,
+    drives: &mut Drives,
+    request: Request,
+    stats: &mut Stats,
+) -> io::Result<()> {
+    if request.kind == CMD_LIST
+        && version == 2
+        && (request.drive == 0 || (request.drive == LIVE_LIST && drives.live))
+        && request.offset == 0
+        && request.length as usize == LIST_BYTES
+    {
+        let list = catalogue(drives, request.drive == LIVE_LIST);
+        return reply(relay, ep, request.handle, 0, &list);
+    }
+    if request.length > MAX_TRANSFER {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "link request exceeds transfer limit",
+        ));
+    }
+    let export = match (version, request.drive) {
+        (1, 0) => drives.exports.get_mut(&1),
+        (2, 1..) => drives.exports.get_mut(&request.drive),
+        _ => None,
+    };
+    let aligned =
+        request.offset.is_multiple_of(SECTOR) && u64::from(request.length).is_multiple_of(SECTOR);
+    let first = request.offset / SECTOR;
+    let count = u64::from(request.length) / SECTOR;
+    let in_range = aligned
+        && first
+            .checked_add(count)
+            .is_some_and(|end| export.as_ref().is_some_and(|export| end <= export.sectors));
+    match request.kind {
+        CMD_READ => {
+            stats.reads += 1;
+            if !in_range {
+                stats.errors += 1;
+                eprintln!(
+                    "link: read outside export {} at sector {first} ({count} sectors)",
+                    request.drive
+                );
+                return reply(relay, ep, request.handle, EIO, &[]);
+            }
+            let mut data = vec![0; request.length as usize];
+            if export.unwrap().read(first, &mut data).is_err() {
+                stats.errors += 1;
+                return reply(relay, ep, request.handle, EIO, &[]);
+            }
+            stats.read_bytes += data.len() as u64;
+            reply(relay, ep, request.handle, 0, &data)
+        }
+        CMD_WRITE => {
+            stats.writes += 1;
+            // The data follows the request whatever happens to it. When it stops
+            // short (a datagram lost in the emulator's relay), a new hello makes
+            // the deck send the request again.
+            let mut data = Vec::with_capacity(request.length as usize);
+            while data.len() < request.length as usize {
+                let packet = match relay.bulk_packet(Instant::now() + DATA_GAP) {
+                    Err(error) if error.kind() == ErrorKind::TimedOut => {
+                        stats.resends += 1;
+                        stats.writes -= 1; // counted again when it comes back
+                        return Err(io::Error::new(
+                            ErrorKind::Interrupted,
+                            "write data stopped short",
+                        ));
+                    }
+                    packet => packet?,
+                };
+                if packet.is_empty() || data.len() + packet.len() > request.length as usize {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "write data from the deck does not match its request",
+                    ));
+                }
+                data.extend_from_slice(&packet);
+            }
+            if !in_range {
+                stats.errors += 1;
+                eprintln!(
+                    "link: write outside export {} at sector {first} ({count} sectors)",
+                    request.drive
+                );
+                return reply(relay, ep, request.handle, EIO, &[]);
+            }
+            let export = export.unwrap();
+            for (i, sector) in data.chunks_exact(SECTOR as usize).enumerate() {
+                export
+                    .overlay
+                    .insert(first + i as u64, sector.try_into().unwrap());
+            }
+            stats.write_bytes += u64::from(request.length);
+            reply(relay, ep, request.handle, 0, &[])
+        }
+        _ => {
+            stats.errors += 1;
+            reply(relay, ep, request.handle, EIO, &[])
+        }
+    }
+}
+
+fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<Vec<Export>> {
+    if paths.len() > MAX_DRIVES || (paths.is_empty() && !auto_usb) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("expected 1 to {MAX_DRIVES} export images"),
+        ));
+    }
+    paths
+        .iter()
+        .map(|(path, name)| Export::open(path, *name))
+        .collect()
+}
+
+/// Serve exports to a deck in the emulator, through the relay on this UDP port.
+pub fn serve(paths: &[(&Path, Option<&str>)], port: u16) -> io::Result<()> {
+    let exports = open_exports(paths, false)?;
+    let socket = listen(port)?;
+    serve_with(Drives::new(exports, None), |_| {
+        Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
+    })
+}
+
+/// Test fixture: volumes arrive as `add device label path` and `remove device`
+/// lines on stdin, so a host test can exercise hotplug without Disk Arbitration.
+/// Debug builds only; release binaries have no `fixture` command.
+#[cfg(debug_assertions)]
+pub fn fixture(port: u16) -> io::Result<()> {
+    use std::io::BufRead;
+
+    let (sender, events) = std::sync::mpsc::channel();
+    let mut drives = Drives::new(Vec::new(), Some(events));
+    drives.next_id = Some(255);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            let mut fields = line.splitn(4, '\t');
+            let mode = fields.next().unwrap_or("");
+            let device = fields.next().unwrap_or("").to_owned();
+            let change = match mode {
+                "add" => {
+                    let label = fields.next().unwrap_or("");
+                    let path = fields.next().unwrap_or("");
+                    match Export::open(Path::new(path), Some(label)) {
+                        Ok(export) => VolumeChange::Mounted(device, export),
+                        Err(error) => {
+                            eprintln!("fixture: {path}: {error}");
+                            continue;
+                        }
+                    }
+                }
+                "remove" => VolumeChange::Unmounted(device),
+                _ => continue,
+            };
+            if sender.send(change).is_err() {
+                break;
+            }
+        }
+    });
+    let socket = listen(port)?;
+    serve_with(drives, |_| {
+        Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(120))
+    })
+}
+
+/// Serve exports to a deck plugged into this computer's USB.
+pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<()> {
+    let exports = open_exports(paths, auto_usb)?;
+    let changes = if auto_usb {
+        #[cfg(target_os = "macos")]
+        {
+            Some(crate::volumes::watch()?)
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "automatic USB volume detection requires macOS",
+        ));
+    } else {
+        None
+    };
+    serve_with(Drives::new(exports, changes), |drives| {
+        UsbLink::wait(Instant::now() + Duration::from_secs(365 * 86400), || {
+            drives.refresh()
+        })
+    })
+}
+
+fn serve_with<T: Transport>(
+    mut drives: Drives,
+    mut connect: impl FnMut(&mut Drives) -> io::Result<T>,
+) -> io::Result<()> {
+    // Keep retries in one session. A relaunched bridge has a new drive table
+    // and must never receive requests from the volume mounted in the old one.
+    let mut hello_setup = HELLO;
+    let session = RandomState::new().hash_one(std::process::id()) as u32;
+    hello_setup[2..6].copy_from_slice(&session.to_le_bytes());
+    let mut stats = Stats::default();
+    let mut reported = Instant::now();
+    loop {
+        let relay = connect(&mut drives)?;
+        let result = 'attached: loop {
+            let (version, ep) = loop {
+                // The hello also makes the deck send a pending request again.
+                let hello = relay.reset().and_then(|()| {
+                    relay.control_in(hello_setup, Instant::now() + Duration::from_secs(10))
+                });
+                match hello {
+                    Ok(reply) => match parse_hello(&reply) {
+                        Ok(ep) => break ep,
+                        Err(error) => break 'attached error,
+                    },
+                    // A stall: the firmware without the mod, or not ready yet.
+                    Err(error) if error.kind() == ErrorKind::Other => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(error) => break 'attached error,
+                }
+            };
+            if let Err(error) = relay.start(&ep) {
+                break 'attached error;
+            }
+            println!(
+                "link: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
+                ep.bulk_in, ep.bulk_out
+            );
+            loop {
+                match relay.bulk_packet(Instant::now() + Duration::from_secs(5)) {
+                    Ok(packet) => {
+                        drives.refresh();
+                        let served = parse_request(&packet).and_then(|request| {
+                            serve_request(&relay, &ep, version, &mut drives, request, &mut stats)
+                        });
+                        match served {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == ErrorKind::Interrupted => {
+                                continue 'attached;
+                            }
+                            Err(error) => break 'attached error,
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::TimedOut => drives.refresh(),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue 'attached,
+                    Err(error) => break 'attached error,
+                }
+                if reported.elapsed() >= Duration::from_secs(5) {
+                    reported = Instant::now();
+                    println!(
+                        "link: {} reads ({} KiB), {} writes ({} KiB), {} errors, {} resends, {} sectors in the overlay",
+                        stats.reads,
+                        stats.read_bytes / 1024,
+                        stats.writes,
+                        stats.write_bytes / 1024,
+                        stats.errors,
+                        stats.resends,
+                        drives.exports
+                            .values()
+                            .map(|export| export.overlay.len())
+                            .sum::<usize>()
+                    );
+                }
+            }
+        };
+        if result.kind() == ErrorKind::ConnectionAborted {
+            println!("CDJ-850 detached; waiting for it again");
+            continue;
+        }
+        return Err(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotplug_keeps_source_ids_bound_to_the_original_volume() {
+        fn export(name: &str) -> Export {
+            Export {
+                name: name.into(),
+                backing: Backing::Image(
+                    File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
+                ),
+                base: 0,
+                sectors: 1,
+                overlay: HashMap::new(),
+            }
+        }
+
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut drives = Drives::new(vec![export("Image")], Some(events));
+        drives.next_id = Some(255);
+        sender
+            .send(VolumeChange::Mounted("disk4s1".into(), export("First")))
+            .unwrap();
+        sender
+            .send(VolumeChange::Mounted("disk5s1".into(), export("Second")))
+            .unwrap();
+        drives.refresh();
+        assert_eq!(&catalogue(&drives, false)[..4], &[2, 1, 0, 0]);
+        let list = catalogue(&drives, true);
+        assert_eq!(list[0], 3);
+        let second = 4 + 2 * DRIVE_BYTES;
+        assert_eq!(&list[second..second + 3], &[COMPUTER_DRIVE, 0, 1]);
+        drives
+            .exports
+            .get_mut(&255)
+            .unwrap()
+            .overlay
+            .insert(0, [7; SECTOR as usize]);
+
+        sender
+            .send(VolumeChange::Unmounted("disk4s1".into()))
+            .unwrap();
+        sender
+            .send(VolumeChange::Mounted(
+                "disk4s1".into(),
+                export("Replacement"),
+            ))
+            .unwrap();
+        drives.refresh();
+        assert!(!drives.exports.contains_key(&255));
+        assert_eq!(drives.exports[&256].name, "Second");
+        assert_eq!(drives.exports[&257].name, "Replacement");
+        assert!(drives.exports[&257].overlay.is_empty());
+
+        drop(sender);
+        drives.refresh();
+        assert_eq!(drives.exports.keys().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn partition_start_skips_an_mbr_only() {
+        let mut mbr = [0u8; 512];
+        mbr[454..458].copy_from_slice(&63u32.to_le_bytes());
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(partition_start(&mbr), 63);
+
+        let mut boot = mbr;
+        boot[0] = 0xeb;
+        boot[11..13].copy_from_slice(&[0x00, 0x02]);
+        assert_eq!(partition_start(&boot), 0);
+        assert_eq!(partition_start(&[0u8; 512]), 0);
+    }
+
+    #[test]
+    fn parse_request_reads_the_nbd_header() {
+        let mut packet = [0u8; 28];
+        assert!(parse_request(&packet).is_err());
+        packet[0..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
+        packet[4..6].copy_from_slice(&2u16.to_be_bytes());
+        packet[6..8].copy_from_slice(&CMD_WRITE.to_be_bytes());
+        packet[8..16].copy_from_slice(&7u64.to_be_bytes());
+        packet[16..24].copy_from_slice(&(3 * SECTOR).to_be_bytes());
+        packet[24..28].copy_from_slice(&1024u32.to_be_bytes());
+        let request = parse_request(&packet).unwrap();
+        assert_eq!(
+            (
+                request.kind,
+                request.drive,
+                request.handle,
+                request.offset,
+                request.length
+            ),
+            (CMD_WRITE, 2, 7, 3 * SECTOR, 1024)
+        );
+        packet[0] = 0x11;
+        assert!(parse_request(&packet).is_err());
+        assert!(parse_request(&[0u8; 64]).is_err());
+    }
+
+    #[test]
+    fn parse_hello_takes_the_endpoints() {
+        let mut hello = [0u8; 64];
+        hello[..7].copy_from_slice(b"UDJL\x01\x85\x04");
+        let (_, ep) = parse_hello(&hello).unwrap();
+        assert_eq!((ep.bulk_in, ep.bulk_out), (0x85, 0x04));
+        hello[4] = 2;
+        assert_eq!(parse_hello(&hello).unwrap().0, 2);
+        hello[4] = 3;
+        assert!(parse_hello(&hello).is_err());
+    }
+}

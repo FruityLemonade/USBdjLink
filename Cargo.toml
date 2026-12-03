@@ -1,0 +1,12 @@
+[package]
+name = "cdj850-bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-2.0-or-later"
+
+[dependencies]
+nusb = "0.2.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "0.8.7"
