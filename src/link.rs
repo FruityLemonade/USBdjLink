@@ -29,6 +29,8 @@ const CMD_WRITE: u16 = 1;
 const CMD_LIST: u16 = 2;
 const HELLO: [u8; 8] = [0xc0, 0x5b, 0, 0, 0, 0, 64, 0];
 const HELLO_MAGIC: &[u8; 4] = b"UDJL";
+/// Malformed hello replies in a row before the link gives up.
+const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
 const NAME_UNITS: usize = 32;
 const DRIVE_BYTES: usize = 4 + NAME_UNITS * 2;
@@ -539,9 +541,19 @@ fn serve_request(
                     packet => packet?,
                 };
                 if packet.is_empty() || data.len() + packet.len() > request.length as usize {
+                    // Out of step with the deck (a packet lost or repeated
+                    // around a hello): a new hello makes it post the write again.
+                    stats.resends += 1;
+                    stats.writes -= 1;
                     return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        "write data from the deck does not match its request",
+                        ErrorKind::Interrupted,
+                        format!(
+                            "write data from the deck does not match its request \
+                             ({} of {} bytes, then a {}-byte packet)",
+                            data.len(),
+                            request.length,
+                            packet.len()
+                        ),
                     ));
                 }
                 data.extend_from_slice(&packet);
@@ -656,6 +668,42 @@ pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<
     })
 }
 
+/// Asks the deck for its link state (usbb_link 1.36 and later; word 14 is
+/// the last timeout's request state in 1.36, pipe fixes:resets from 1.37) and logs it,
+/// after a transfer stalled. Older builds stall the request; nothing is logged.
+fn log_deck_state(relay: &impl Transport) {
+    const NAMES: [&str; 15] = [
+        "pipe4ctr:pipe5ctr",
+        "cfifosel:cfifoctr",
+        "brdysts:brdyenb",
+        "intenb0:intsts0",
+        "request",
+        "reply",
+        "d0fifosel:d1fifosel",
+        "hellos",
+        "posts",
+        "timeouts",
+        "bad replies",
+        "select misses",
+        "receives",
+        "pipe fixes:resets",
+        "stall pipe5",
+    ];
+    let setup = [0xc0, 0x5d, 0, 0, 0, 0, 64, 0];
+    let Ok(reply) = relay.control_in(setup, Instant::now() + Duration::from_secs(1)) else {
+        return;
+    };
+    if reply.len() < 64 || &reply[..4] != b"UDJS" {
+        return;
+    }
+    let words = reply[4..64]
+        .chunks_exact(4)
+        .zip(NAMES)
+        .map(|(w, name)| format!("{name} {:08x}", u32::from_be_bytes(w.try_into().unwrap())))
+        .collect::<Vec<_>>();
+    eprintln!("link: deck state: {}", words.join(", "));
+}
+
 fn serve_with<T: Transport>(
     mut drives: Drives,
     mut connect: impl FnMut(&mut Drives) -> io::Result<T>,
@@ -669,7 +717,9 @@ fn serve_with<T: Transport>(
     let mut reported = Instant::now();
     loop {
         let relay = connect(&mut drives)?;
+        let mut stalled_hello = false;
         let result = 'attached: loop {
+            let mut bad_hellos = 0;
             let (version, ep) = loop {
                 // The hello also makes the deck send a pending request again.
                 let hello = relay.reset().and_then(|()| {
@@ -678,10 +728,29 @@ fn serve_with<T: Transport>(
                 match hello {
                     Ok(reply) => match parse_hello(&reply) {
                         Ok(ep) => break ep,
-                        Err(error) => break 'attached error,
+                        // Seen once right after the computer configured the deck.
+                        Err(error) if bad_hellos < BAD_HELLO_RETRIES => {
+                            bad_hellos += 1;
+                            eprintln!(
+                                "link: {error} ({} bytes: {:02x?}), saying hello again",
+                                reply.len(),
+                                &reply[..reply.len().min(8)]
+                            );
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        Err(error) => {
+                            break 'attached io::Error::new(
+                                error.kind(),
+                                format!("{error}: {:02x?}", &reply[..reply.len().min(8)]),
+                            )
+                        }
                     },
                     // A stall: the firmware without the mod, or not ready yet.
                     Err(error) if error.kind() == ErrorKind::Other => {
+                        if !stalled_hello {
+                            eprintln!("link: no hello yet ({error}), still trying");
+                            stalled_hello = true;
+                        }
                         std::thread::sleep(Duration::from_millis(200));
                     }
                     Err(error) => break 'attached error,
@@ -704,13 +773,19 @@ fn serve_with<T: Transport>(
                         match served {
                             Ok(()) => {}
                             Err(error) if error.kind() == ErrorKind::Interrupted => {
+                                eprintln!("link: {error}, saying hello again");
+                                log_deck_state(&relay);
                                 continue 'attached;
                             }
                             Err(error) => break 'attached error,
                         }
                     }
                     Err(error) if error.kind() == ErrorKind::TimedOut => drives.refresh(),
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue 'attached,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {
+                        eprintln!("link: {error}, saying hello again");
+                        log_deck_state(&relay);
+                        continue 'attached;
+                    }
                     Err(error) => break 'attached error,
                 }
                 if reported.elapsed() >= Duration::from_secs(5) {

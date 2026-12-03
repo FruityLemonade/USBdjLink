@@ -90,6 +90,19 @@ fn link_endpoints(device: &nusb::Device) -> io::Result<Endpoints> {
 impl UsbLink {
     fn open(info: &nusb::DeviceInfo) -> io::Result<Self> {
         let device = info.open().wait().map_err(device_error)?;
+        // macOS enumerates the deck but never selects its configuration (no
+        // driver of its own claims it), so the link does.
+        if device.active_configuration().is_err() {
+            device.set_configuration(1).wait().map_err(|error| {
+                match error.kind() {
+                    nusb::ErrorKind::Disconnected => detached(),
+                    // Not ready (kIOReturnNotReady while the deck is still
+                    // enumerating) or opened by another process for a moment:
+                    // try again on the next poll.
+                    _ => io::Error::new(ErrorKind::WouldBlock, error),
+                }
+            })?;
+        }
         let endpoints = link_endpoints(&device)?;
         let interface = device
             .claim_interface(LINK_INTERFACE)
@@ -134,9 +147,9 @@ impl UsbLink {
                         let since = *unconfigured_since.get_or_insert_with(Instant::now);
                         if !warned && since.elapsed() >= UNCONFIGURED_WARNING {
                             eprintln!(
-                                "The CDJ-850 is on USB but this computer has not configured it \
-                                 ({error}). Its enumeration failed: replug the cable, and check \
-                                 that the deck runs a usbb_link build with the EP0 FIFO fix."
+                                "The CDJ-850 is on USB but the bridge cannot configure it yet \
+                                 ({error}). Still trying; quit apps that use the deck's MIDI \
+                                 or replug the cable if this lasts."
                             );
                             warned = true;
                         }
@@ -251,10 +264,19 @@ impl Transport for UsbLink {
         })?;
         completion.status.map_err(bulk_error)?;
         let packet = completion.buffer[..completion.actual_len].to_vec();
+        let empty = packet.is_empty();
         let mut buffer = completion.buffer;
         buffer.clear();
         buffer.set_requested_len(bulk_in.max_packet_size());
         bulk_in.submit(buffer);
+        if empty {
+            // Older usbb_link builds could commit a request header before the
+            // FIFO switched pipes. A hello makes the deck send it again.
+            return Err(io::Error::new(
+                ErrorKind::Interrupted,
+                "empty bulk IN packet from the deck",
+            ));
+        }
         Ok(packet)
     }
 
@@ -263,6 +285,17 @@ impl Transport for UsbLink {
             .bulk_out
             .borrow_mut()
             .transfer_blocking(data.to_vec().into(), OUT_TIMEOUT);
-        completion.status.map_err(bulk_error)
+        completion.status.map_err(|error| match error {
+            TransferError::Cancelled => io::Error::new(
+                ErrorKind::Interrupted,
+                format!(
+                    "the deck took {} of {} reply bytes within {} s",
+                    completion.actual_len,
+                    data.len(),
+                    OUT_TIMEOUT.as_secs()
+                ),
+            ),
+            error => bulk_error(error),
+        })
     }
 }

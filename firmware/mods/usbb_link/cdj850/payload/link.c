@@ -102,11 +102,8 @@ enum { MOUNTED, OFF, SWITCHING, LIST, MOUNTING, DETACHING, EXITING, SWITCH_VIA_H
 /* --- SH7263 USB module, the CDJ-850's offsets --- */
 #define USB_REG(off)    C850_U16(0xFFFC1C00u + (off))
 #define CFIFO           C850_U8(0xFFFC1C10u)
-#define D1FIFO          C850_U8(0xFFFC1C18u)
 #define CFIFOSEL        USB_REG(0x1E)
 #define CFIFOCTR        USB_REG(0x20)
-#define D1FIFOSEL       USB_REG(0x2A)
-#define D1FIFOCTR       USB_REG(0x2C)
 #define INTENB0         USB_REG(0x30)
 #define BRDYENB         USB_REG(0x36)
 #define BEMPENB         USB_REG(0x3A)
@@ -126,21 +123,28 @@ enum { MOUNTED, OFF, SWITCHING, LIST, MOUNTING, DETACHING, EXITING, SWITCH_VIA_H
 
 enum {
     /* Pipes 3 (bulk IN EP3), 6 (interrupt OUT EP6) and 7 (interrupt IN EP7)
-     * are the stock ones in PC mode; pipes 4 and 5 and D1FIFO are free. */
+     * are the stock ones in PC mode; pipes 4 and 5 are free. */
     OUT_PIPE = 4, OUT_EP = 0x04, IN_PIPE = 5, IN_EP = 0x85,
     LINK_IF = 5, BULK_PACKET = 64, HEADER_BYTES = 28,
     STOCK_CONFIG_LEN = 198, CONFIG_LEN = 198 + 9 + 7 + 7,
-    REQ_HELLO = 0x5BC0, REQ_GET_DESCRIPTOR = 0x0680, REQ_GET_INTERFACE = 0x0A81,
+    REQ_HELLO = 0x5BC0, REQ_STATE = 0x5DC0, STATE_BYTES = 64, REQ_GET_DESCRIPTOR = 0x0680, REQ_GET_INTERFACE = 0x0A81,
     REQ_SET_INTERFACE = 0x0B01, REQ_CLEAR_EP_FEATURE = 0x0102,
     HELLO_BYTES = 64, EP0_PACKET = 64,
     VALID = 0x0008, CTSQ_MASK = 7, DVSQ_MASK = 0x70, CONFIGURED = 0x30, VBUS_PRESENT = 0x80,
     BRDY = 0x0100, BEMP = 0x0400, CTRT = 0x0800,
     READ_DATA = 1, READ_STATUS = 2,
     FIFO_TX = 0x20, FIFO_BVAL = 0x8000, FIFO_BCLR = 0x4000, FIFO_FRDY = 0x2000,
-    FIFO_DTLN = 0x0FFF, FIFO_SEL_MASK = 0x0027,       /* ISEL and CURPIPE */
+    FIFO_DTLN = 0x0FFF, FIFO_SEL_MASK = 0x002F,       /* ISEL and all of CURPIPE */
+    FIFO_MBW = 0x0C00, SELECT_SETTLE = 200, DRAIN_PACKETS = 8, CFIFO_SPIN = 100000, PIPE_SPIN = 10000,
     EP0_SPIN = 100000,                          /* BEMP polls between packets */
-    PID_BUF = 1, PID_STALL = 2, CCPL = 4, PIPE_ACLRM = 0x0200, PIPE_SQCLR = 0x0100,
+    PID_BUF = 1, PID_STALL = 2, CCPL = 4, PIPE_ACLRM = 0x0200, PIPE_SQCLR = 0x0100, PIPE_BSTS = 0x8000,
     CFG_BULK = 0x4000, CFG_TX = 0x0010, DVSQ_ADDRESS = 0x20,
+};
+
+enum {
+    OUT_CFG = CFG_BULK | (OUT_EP & 0xF), OUT_BUF = (7u << 10) | 0x40,
+    IN_CFG = CFG_BULK | CFG_TX | (IN_EP & 0xF), IN_BUF = 0x48,
+    CFG_MASK = 0xC01F, BUF_MASK = 0x7CFF, PID_MASK = 3,
 };
 
 enum { REQUEST_MAGIC = 0x25609513, REPLY_MAGIC = 0x67446698, HELLO_MAGIC = 0x55444A4C };
@@ -158,8 +162,12 @@ volatile u32 usbb_link_reads, usbb_link_read_sectors;
 volatile u32 usbb_link_writes, usbb_link_write_sectors;
 volatile u32 usbb_link_timeouts, usbb_link_errors, usbb_link_rx_bad, usbb_link_other;
 /* At the last timeout: request state, header due, bytes of data left; then
- * BRDYENB:BRDYSTS and PIPE5CTR:D1FIFOCTR (selected on pipe 5). */
+ * BRDYENB:BRDYSTS and PIPE5CTR:CFIFOCTR (selected on pipe 5). */
 volatile u32 usbb_link_stall[3];
+/* Link pipe FIFO selects that missed FRDY, and OUT buffers read. */
+volatile u32 usbb_link_select_misses, usbb_link_receives;
+/* Times the stock code was found to have changed a link pipe. */
+volatile u32 usbb_link_pipe_fixes, usbb_link_pipe_resets;
 
 static struct {
     volatile u32 state;
@@ -223,12 +231,12 @@ static void link_pipe_setup(void)
     PIPECTR(OUT_PIPE) = 0;                      /* NAK while configuring */
     PIPECTR(IN_PIPE) = 0;
     PIPESEL = OUT_PIPE;
-    PIPECFG = CFG_BULK | (OUT_EP & 0xF);        /* bulk, receive */
-    PIPEBUF = (7u << 10) | 0x40;                /* 512 bytes at block 0x40 */
+    PIPECFG = OUT_CFG;                          /* bulk, receive */
+    PIPEBUF = OUT_BUF;                          /* 512 bytes at block 0x40 */
     PIPEMAXP = BULK_PACKET;
     PIPESEL = IN_PIPE;
-    PIPECFG = CFG_BULK | CFG_TX | (IN_EP & 0xF);
-    PIPEBUF = 0x48;                             /* 64 bytes at block 0x48 */
+    PIPECFG = IN_CFG;
+    PIPEBUF = IN_BUF;                           /* 64 bytes at block 0x48 */
     PIPEMAXP = BULK_PACKET;
     PIPESEL = sel;
     pipe_restart(OUT_PIPE);
@@ -289,24 +297,69 @@ static void rx_word(u32 w)
 static u32 rx_acc;
 static unsigned rx_bytes;
 
+/* The fixed wait of the stock select helper 0x0C0021C4 (a 100-step loop on
+ * the stack) after a port switch: until it passes, FRDY can still describe
+ * the port's previous pipe or direction. */
+static void select_settle(void)
+{
+    volatile unsigned n;
+
+    for (n = 0; n < SELECT_SETTLE; n++)
+        ;
+}
+
+/* Points CFIFO at a link pipe and waits until it is ready. The link used
+ * D1FIFO up to 1.33, but the stock code runs DMA through D1FIFO (it sets and
+ * clears DREQE there), and on a deck every request header sent through it
+ * arrived empty. CFIFO is the port the stock code itself writes bytes to,
+ * and the EP0 replies through it arrive whole. ISEL stays clear: a pipe's
+ * direction comes from its PIPECFG. */
+static int cfifo_pipe(unsigned pipe)
+{
+    unsigned i;
+
+    CFIFOSEL = (CFIFOSEL & ~FIFO_SEL_MASK) | pipe;
+    select_settle();
+    CFIFOSEL &= ~FIFO_MBW;                      /* 8-bit access */
+    for (i = 0; i < PIPE_SPIN && !(CFIFOCTR & FIFO_FRDY); i++)
+        ;
+    return (CFIFOCTR & FIFO_FRDY) != 0;
+}
+
+/* Gives CFIFO back to the pipe the stock code had selected, settled, so
+ * that stock code interrupted between its select and its writes finds the
+ * port ready again. */
+static void cfifo_restore(u16 sel)
+{
+    CFIFOSEL = sel;
+    select_settle();
+}
+
 static void link_receive(void)
 {
-    u16 sel = D1FIFOSEL;
+    u16 sel = CFIFOSEL;
     unsigned n, i;
 
     BRDYSTS = (u16)~(1u << OUT_PIPE);
-    D1FIFOSEL = OUT_PIPE;                       /* 8-bit access, as the stock CFIFO code */
-    for (i = 0; i < 1000 && !(D1FIFOCTR & FIFO_FRDY); i++)
-        ;
-    n = D1FIFOCTR & FIFO_DTLN;
+    if (!cfifo_pipe(OUT_PIPE)) {
+        usbb_link_select_misses++;
+        /* No new BRDY comes for data already waiting: link_poll() and the
+         * next interrupt see it in PIPE4CTR BSTS and try again. Up to 1.34
+         * the data stayed there, the computer's reply stopped, and the
+         * deck's request timed out ("cannot access library"). */
+        cfifo_restore(sel);
+        return;
+    }
+    n = CFIFOCTR & FIFO_DTLN;
+    usbb_link_receives++;
     while (n--) {
-        rx_acc = (rx_acc << 8) | D1FIFO;
+        rx_acc = (rx_acc << 8) | CFIFO;
         if (++rx_bytes == 4) {
             rx_bytes = 0;
             rx_word(rx_acc);
         }
     }
-    D1FIFOSEL = sel;
+    cfifo_restore(sel);
 }
 
 /* EP0 IN data stages: the hello and the configuration descriptor. */
@@ -334,31 +387,89 @@ static u32 in_left;
 
 static void in_next(void)
 {
-    u16 sel = D1FIFOSEL;
+    u16 sel = CFIFOSEL;
     unsigned i, n;
 
     if (!pipe_ready || (!header_due && !in_left))
         return;
-    D1FIFOSEL = IN_PIPE;
-    for (i = 0; i < 1000 && !(D1FIFOCTR & FIFO_FRDY); i++)
-        ;
-    if (D1FIFOCTR & FIFO_FRDY) {
+    if (cfifo_pipe(IN_PIPE)) {
         if (header_due) {
             header_due = 0;
             for (i = 0; i < HEADER_BYTES; i++)
-                D1FIFO = header[i];
-            D1FIFOCTR = FIFO_BVAL;              /* a short packet ends it */
+                CFIFO = header[i];
+            CFIFOCTR = FIFO_BVAL;               /* a short packet ends it */
         } else {
             n = in_left < BULK_PACKET ? in_left : BULK_PACKET;
             for (i = 0; i < n; i++)
-                D1FIFO = in_src[i];
+                CFIFO = in_src[i];
             in_src += n;
             in_left -= n;
             if (n < BULK_PACKET)
-                D1FIFOCTR = FIFO_BVAL;
+                CFIFOCTR = FIFO_BVAL;
         }
     }
-    D1FIFOSEL = sel;
+    cfifo_restore(sel);
+}
+
+/* Moves link data whenever a pipe is ready, BRDY or not: also after a FIFO
+ * select that timed out, which leaves no BRDY to come. BSTS says whether the
+ * OUT pipe holds data and whether the IN pipe can take a packet, without
+ * selecting either. Runs in the interrupt handler, or with interrupts masked
+ * while a request waits. */
+static int pipe_intact(unsigned pipe, unsigned cfg, unsigned buf)
+{
+    PIPESEL = pipe;
+    return (PIPECFG & CFG_MASK) == cfg && (PIPEBUF & BUF_MASK) == buf &&
+           (PIPEMAXP & 0x07FF) == BULK_PACKET;
+}
+
+/* The stock code has generic pipe start and stop routines (0x0C002D08,
+ * 0x0C002D42: BRDYENB bit, PID). On a deck something in it stopped pipe 4
+ * while the link was up (PIPE4CTR NAK, its BRDYENB bit cleared): the
+ * computer's reply then waited until the request timed out. Put the link's
+ * pipes back whenever that happens. */
+static void link_guard(void)
+{
+    u16 sel;
+    int intact;
+
+    if ((BRDYENB & LINK_PIPE_BITS) == LINK_PIPE_BITS &&
+        (PIPECTR(OUT_PIPE) & PID_MASK) == PID_BUF &&
+        (PIPECTR(IN_PIPE) & PID_MASK) == PID_BUF)
+        return;
+    sel = PIPESEL;
+    intact = pipe_intact(OUT_PIPE, OUT_CFG, OUT_BUF) && pipe_intact(IN_PIPE, IN_CFG, IN_BUF);
+    PIPESEL = sel;
+    if (!intact) {
+        /* Reconfigured for something else: start over. The computer sees
+         * its transfer stall and says hello again. */
+        usbb_link_pipe_resets++;
+        link_pipe_setup();
+        return;
+    }
+    usbb_link_pipe_fixes++;
+    BRDYENB |= LINK_PIPE_BITS;
+    INTENB0 |= BRDY;
+    if ((PIPECTR(OUT_PIPE) & PID_MASK) != PID_BUF)
+        PIPECTR(OUT_PIPE) = PID_BUF;
+    if ((PIPECTR(IN_PIPE) & PID_MASK) != PID_BUF)
+        PIPECTR(IN_PIPE) = PID_BUF;
+}
+
+static void link_poll(void)
+{
+    if (!pipe_ready)
+        return;
+    unsigned n;
+
+    link_guard();
+    /* The computer refills the OUT buffer within microseconds of a read:
+     * take what has already arrived instead of one packet per wake-up. */
+    for (n = 0; n < DRAIN_PACKETS &&
+                ((BRDYSTS & (1u << OUT_PIPE)) || (PIPECTR(OUT_PIPE) & PIPE_BSTS)); n++)
+        link_receive();
+    if ((header_due || in_left) && (PIPECTR(IN_PIPE) & PIPE_BSTS))
+        in_next();
 }
 
 /* Hand the pending request to the computer. */
@@ -395,10 +506,18 @@ static int cfifo_tx(void)
 {
     unsigned i;
 
-    CFIFOSEL = FIFO_TX;
-    for (i = 0; i < 1000 && (CFIFOSEL & FIFO_SEL_MASK) != FIFO_TX; i++)
-        ;
-    for (i = 0; i < 1000 && !(CFIFOCTR & FIFO_FRDY); i++)
+    /* ISEL and CURPIPE. The stock helper clears only 0x27 (pipes 0-7); a
+     * pipe 8 or 9 left selected would turn the DCP into pipe 8. */
+    CFIFOSEL = (CFIFOSEL & ~FIFO_SEL_MASK) | FIFO_TX;
+    select_settle();
+    CFIFOSEL &= ~FIFO_MBW;                      /* 8-bit access, as the stock CFIFO code */
+    /* Empty the DCP buffer first, as Linux's r8a66597 driver does before every
+     * EP0 IN packet: a reply left in it (an earlier stage the host abandoned)
+     * keeps FRDY low for good. 1.29 wrote over such leftovers (hellos with
+     * descriptor bytes in front); 1.30 and 1.31 waited for FRDY and stalled.
+     * Callers only send once the last packet has left, so nothing is lost. */
+    CFIFOCTR = FIFO_BCLR;
+    for (i = 0; i < CFIFO_SPIN && !(CFIFOCTR & FIFO_FRDY); i++)
         ;
     return (CFIFOCTR & FIFO_FRDY) != 0;
 }
@@ -423,7 +542,7 @@ static int send_packet(void)
         if (short_packet)
             CFIFOCTR = FIFO_BVAL;               /* a short packet ends the stage */
     }
-    CFIFOSEL = fifo;
+    cfifo_restore(fifo);
     return ok;
 }
 
@@ -448,26 +567,36 @@ static void ep0_in(const u8 *src, unsigned len)
     tx_src = src;
     tx_len = len;
     tx_pos = 0;
+    if (!cfifo_tx()) {
+        /* Never answer with whatever the buffer holds: a stall makes the
+         * computer ask again. */
+        cfifo_restore(fifo);
+        DCPCTR = PID_STALL;
+        return;
+    }
     tx_active = 1;
-    if (cfifo_tx())
-        CFIFOCTR = FIFO_BCLR;
-    CFIFOSEL = fifo;
     BEMPSTS = (u16)~1u;
     BEMPENB |= 1;
     INTENB0 |= BEMP;
-    send_packet();
+    if (!send_packet()) {
+        ep0_release();
+        cfifo_restore(fifo);
+        DCPCTR = PID_STALL;
+        return;
+    }
     DCPCTR = PID_BUF;
     for (spin = 0; tx_pos < tx_len && spin < EP0_SPIN; spin++) {
         u16 status = INTSTS0;
 
         if ((status & VALID) || (status & CTSQ_MASK) != READ_DATA)
-            return;                             /* a new setup, or the host stopped */
+            break;                              /* a new setup, or the host stopped */
         if (BEMPSTS & 1) {
             if (!send_packet())
-                return;
+                break;
             spin = 0;
         }
     }
+    cfifo_restore(fifo);
 }
 
 static void serve_hello(u32 session)
@@ -530,6 +659,33 @@ static void ack(void)
 }
 
 /* A request the link answers: 1 handled (or stalled), 0 not ours. */
+/* EP0 IN 0xC0/0x5D: the link's state for the computer's log, read when a
+ * transfer stalls. Big-endian words; changes nothing. */
+static u8 state_pkt[STATE_BYTES] __attribute__((aligned(4)));
+
+static void serve_state(unsigned length)
+{
+    u8 *p = state_pkt;
+
+    put32(p + 0, 0x55444A53);                   /* "UDJS" */
+    put32(p + 4, (u32)PIPECTR(OUT_PIPE) << 16 | PIPECTR(IN_PIPE));
+    put32(p + 8, (u32)CFIFOSEL << 16 | CFIFOCTR);
+    put32(p + 12, (u32)BRDYSTS << 16 | BRDYENB);
+    put32(p + 16, (u32)INTENB0 << 16 | INTSTS0);
+    put32(p + 20, req.state << 28 | header_due << 24 | (in_left & 0xFFFFFF));
+    put32(p + 24, rx_words << 28 | rx_bytes << 24 | (rx_left & 0xFFFFFF));
+    put32(p + 28, (u32)USB_REG(0x24) << 16 | USB_REG(0x2A));  /* D0FIFOSEL, D1FIFOSEL */
+    put32(p + 32, usbb_link_hellos);
+    put32(p + 36, usbb_link_posts);
+    put32(p + 40, usbb_link_timeouts);
+    put32(p + 44, usbb_link_rx_bad);
+    put32(p + 48, usbb_link_select_misses);
+    put32(p + 52, usbb_link_receives);
+    put32(p + 56, usbb_link_pipe_fixes << 16 | (usbb_link_pipe_resets & 0xFFFF));
+    put32(p + 60, usbb_link_stall[2]);
+    ep0_in(p, length < STATE_BYTES ? length : STATE_BYTES);
+}
+
 static int link_setup(int configured)
 {
     unsigned request = USBREQ, value = USBVAL, index = USBINDX, length = USBLENG;
@@ -572,6 +728,11 @@ static int link_setup(int configured)
         ack();
         return 1;
     }
+    if (request == REQ_STATE && link_active()) {
+        INTSTS0 = (u16)~(CTRT | VALID);
+        serve_state(length);
+        return 1;
+    }
     if (request != REQ_HELLO)
         return 0;
     INTSTS0 = (u16)~(CTRT | VALID);
@@ -604,12 +765,9 @@ void usbb_link_irq(void)
     } else {
         if (!pipe_ready)
             link_pipe_setup();
-        if (BRDYSTS & (1u << OUT_PIPE))
-            link_receive();
-        if (BRDYSTS & (1u << IN_PIPE)) {
+        if (BRDYSTS & (1u << IN_PIPE))
             BRDYSTS = (u16)~(1u << IN_PIPE);
-            in_next();
-        }
+        link_poll();
         post();
     }
 
@@ -631,7 +789,20 @@ void usbb_link_irq(void)
         ep0_release();
         return;
     }
-    usb_function_irq();
+    if (pipe_ready) {
+        /* Hide the link's pipes from the stock handler. It walks BRDYSTS &
+         * BRDYENB, and for a pipe with no transfer of its own it stops the
+         * pipe (NAK, BRDYENB bit cleared): a packet arriving during this
+         * interrupt made it stop pipe 4. Then every link packet waited for
+         * the 1 ms poll, which is too slow for library loads and playback. */
+        u16 own = BRDYENB & LINK_PIPE_BITS;
+
+        BRDYENB &= ~LINK_PIPE_BITS;
+        usb_function_irq();
+        BRDYENB |= own;
+    } else {
+        usb_function_irq();
+    }
 }
 
 /* --- task side --- */
@@ -667,17 +838,22 @@ static int xfer(u32 type, unsigned drive, u32 sector, u8 *buf, u32 bytes)
     req.state = PENDING;
     post();
     irq_restore(sr);
-    for (t = 0; req.state != DONE && t < TIMEOUT_MS; t++)
+    for (t = 0; req.state != DONE && t < TIMEOUT_MS; t++) {
         delay_ms(1);
+        sr = irq_save();
+        if (host_ready && !lost_host)
+            link_poll();
+        irq_restore(sr);
+    }
     sr = irq_save();
     r = req.state == DONE ? req.result : -1;
     if (req.state != DONE) {
-        u16 sel = D1FIFOSEL;
+        u16 sel = CFIFOSEL;
         usbb_link_stall[0] = req.state << 28 | header_due << 24 | in_left;
         usbb_link_stall[1] = (u32)BRDYENB << 16 | BRDYSTS;
-        D1FIFOSEL = IN_PIPE;
-        usbb_link_stall[2] = (u32)PIPECTR(IN_PIPE) << 16 | D1FIFOCTR;
-        D1FIFOSEL = sel;
+        cfifo_pipe(IN_PIPE);
+        usbb_link_stall[2] = (u32)PIPECTR(IN_PIPE) << 16 | CFIFOCTR;
+        cfifo_restore(sel);
         header_due = in_left = 0;               /* stop sending its data */
         usbb_link_timeouts++;
     }
