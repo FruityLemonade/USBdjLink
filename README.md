@@ -2,6 +2,10 @@
 
 The Rust app serves a computer-hosted rekordbox export to QEMU over NBD with `serve`, checks rear USB-B communication with `probe`, verifies a 512-byte export sector through USB-B with `read-sector`, and serves exports to the CDJ-850's USB+PC drive selector with `link` (emulator) or `link-usb` (USB cable). On macOS, `link-usb` can serve flash drives directly as they are plugged in.
 
+## Firmware patcher
+
+[Open the patcher](https://fruitylemonade.github.io/USBdjLink/) to build a CDJ-850 update in the browser from your original v1.13 `C850MAIN.UPD`. It offers the [cdj-850-mods](https://fruitylemonade.github.io/cdj-850-mods/) Experimental build plus the `usbb_link` mod, or the stock firmware with a new version number. The link has only been tested in the emulator, so keep the original update for recovery. The site's source is in [`patcher`](patcher).
+
 ## Browse and play a computer-hosted export
 
 Run these commands from the USBdjLink project folder. Point `CDJ850_EMU_DIR` at the emulator checkout in each terminal that runs its tools. Start with a legacy rekordbox Device Library export whose root contains `PIONEER/rekordbox/export.pdb`, the analysis tree, and the audio files. Use the existing raw FAT stick image if the emulator setup already made one.
