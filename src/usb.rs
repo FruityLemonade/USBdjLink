@@ -6,11 +6,14 @@
 //! the vendor interface (5) is claimed. It has no kernel driver on macOS or Linux.
 //! On Windows it needs WinUSB bound to interface 5 (for example with Zadig).
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nusb::transfer::{Bulk, ControlIn, ControlType, In, Out, Recipient, TransferError};
-use nusb::{Endpoint, Interface, MaybeFuture};
+use nusb::{DeviceId, Endpoint, Interface, MaybeFuture};
 
 use crate::link::{Endpoints, Transport};
 
@@ -20,6 +23,7 @@ const LINK_INTERFACE: u8 = 5;
 /// Bulk IN transfers kept queued, one packet each, as the relay delivers them.
 const IN_FLIGHT: usize = 8;
 const OUT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the deck may sit on USB unconfigured before the bridge says so.
 const UNCONFIGURED_WARNING: Duration = Duration::from_secs(8);
 
@@ -122,17 +126,42 @@ impl UsbLink {
         })
     }
 
-    /// The first CDJ-850 on USB, waiting for one to be plugged in.
-    pub(crate) fn wait(deadline: Instant, mut on_poll: impl FnMut()) -> io::Result<Self> {
-        let mut waiting = false;
-        let mut unconfigured_since: Option<Instant> = None;
-        let mut warned = false;
+    /// Keep discovering CDJ-850s while each claimed interface runs independently.
+    pub(crate) fn serve_all(
+        mut on_poll: impl FnMut(),
+        serve: impl Fn(&Self, &str) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let serve = Arc::new(serve);
+        let mut players: HashMap<DeviceId, JoinHandle<()>> = HashMap::new();
+        let mut open_failures = HashMap::new();
+        let mut listing_failed = false;
+        println!("Watching for CDJ-850 USB links (press USB+PC on each deck)");
         loop {
             on_poll();
-            let devices = nusb::list_devices()
-                .wait()?
-                .filter(|d| d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID);
+            players.retain(|_, player| !player.is_finished());
+            let devices = match nusb::list_devices().wait() {
+                Ok(devices) => {
+                    listing_failed = false;
+                    devices.filter(|d| d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID)
+                }
+                Err(error) => {
+                    if !listing_failed {
+                        eprintln!("USB device scan failed ({error}). Still trying.");
+                        listing_failed = true;
+                    }
+                    thread::sleep(DISCOVERY_INTERVAL);
+                    continue;
+                }
+            };
+            let mut present = HashSet::new();
             for info in devices {
+                // Identical players may report the same serial number.
+                let id = info.id();
+                present.insert(id);
+                if players.contains_key(&id) {
+                    continue;
+                }
+                let name = format!("CDJ-850 USB {}:{}", info.bus_id(), info.device_address());
                 let link = match Self::open(&info) {
                     Ok(link) => link,
                     Err(error)
@@ -143,38 +172,48 @@ impl UsbLink {
                     {
                         continue;
                     }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        let since = *unconfigured_since.get_or_insert_with(Instant::now);
-                        if !warned && since.elapsed() >= UNCONFIGURED_WARNING {
+                    Err(error) => {
+                        let (since, warned) =
+                            open_failures.entry(id).or_insert((Instant::now(), false));
+                        if !*warned
+                            && (error.kind() != ErrorKind::WouldBlock
+                                || since.elapsed() >= UNCONFIGURED_WARNING)
+                        {
                             eprintln!(
-                                "The CDJ-850 is on USB but the bridge cannot configure it yet \
-                                 ({error}). Still trying; quit apps that use the deck's MIDI \
-                                 or replug the cable if this lasts."
+                                "{name}: cannot open link interface ({error}). Still trying."
                             );
-                            warned = true;
+                            *warned = true;
                         }
                         continue;
                     }
-                    Err(error) => return Err(error),
                 };
-                println!(
-                    "configured vid=08e4 pid=0157 on USB, link interface {LINK_INTERFACE} \
-                     (bulk IN 0x{:02x}, bulk OUT 0x{:02x})",
-                    link.endpoints.bulk_in, link.endpoints.bulk_out
-                );
-                return Ok(link);
+                open_failures.remove(&id);
+                let serve = Arc::clone(&serve);
+                let worker = thread::Builder::new().name(name.clone()).spawn(move || {
+                    println!(
+                        "{name}: configured link interface {LINK_INTERFACE} \
+                         (bulk IN 0x{:02x}, bulk OUT 0x{:02x})",
+                        link.endpoints.bulk_in, link.endpoints.bulk_out
+                    );
+                    match serve(&link, &name) {
+                        Err(error) if error.kind() == ErrorKind::ConnectionAborted => {
+                            println!("{name}: detached");
+                        }
+                        Err(error) => eprintln!("{name}: {error}. Reopening link interface."),
+                        Ok(()) => {}
+                    }
+                });
+                match worker {
+                    Ok(worker) => {
+                        players.insert(id, worker);
+                    }
+                    Err(error) => {
+                        eprintln!("Cannot start a CDJ-850 link session ({error}). Still trying.")
+                    }
+                }
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    ErrorKind::TimedOut,
-                    "no CDJ-850 (08e4:0157) on USB",
-                ));
-            }
-            if !waiting {
-                println!("Waiting for the CDJ-850 USB link (press USB+PC on the deck)");
-                waiting = true;
-            }
-            std::thread::sleep(Duration::from_millis(500));
+            open_failures.retain(|id, _| present.contains(id));
+            thread::sleep(DISCOVERY_INTERVAL);
         }
     }
 }

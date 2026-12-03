@@ -15,7 +15,7 @@ use std::hash::BuildHasher;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::usb::UsbLink;
@@ -42,13 +42,14 @@ const EIO: u32 = 5;
 /// Longest pause inside a write's data before the request is asked for again.
 const DATA_GAP: Duration = Duration::from_millis(500);
 
+type Overlay = HashMap<u64, [u8; SECTOR as usize]>;
+
 pub(crate) struct Export {
     name: String,
     backing: Backing,
     /// Byte offset of the FAT partition in the image.
     base: u64,
     sectors: u64,
-    overlay: HashMap<u64, [u8; SECTOR as usize]>,
 }
 
 enum Backing {
@@ -89,7 +90,6 @@ impl Export {
             backing: Backing::Image(file),
             base,
             sectors: (len - base) / SECTOR,
-            overlay: HashMap::new(),
         })
     }
 
@@ -111,11 +111,10 @@ impl Export {
             backing: Backing::Usb(volume),
             base: 0,
             sectors: size / SECTOR,
-            overlay: HashMap::new(),
         })
     }
 
-    fn read(&self, sector: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read(&self, sector: u64, buf: &mut [u8], overlay: Option<&Overlay>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let raw;
         let file = match &self.backing {
@@ -126,10 +125,13 @@ impl Export {
                 &raw
             }
         };
+        let Some(overlay) = overlay else {
+            return file.read_exact_at(buf, self.base + sector * SECTOR);
+        };
         let width = SECTOR as usize;
         let mut start = 0;
         for (i, n) in (sector..).take(buf.len() / width).enumerate() {
-            let Some(data) = self.overlay.get(&n) else {
+            let Some(data) = overlay.get(&n) else {
                 continue;
             };
             if start < i {
@@ -233,7 +235,7 @@ pub(crate) enum VolumeChange {
 }
 
 struct Drives {
-    exports: BTreeMap<u16, Export>,
+    exports: BTreeMap<u16, Arc<Export>>,
     volumes: HashMap<String, u16>,
     next_id: Option<u16>,
     changes: Option<Receiver<VolumeChange>>,
@@ -244,7 +246,7 @@ impl Drives {
     fn new(exports: Vec<Export>, changes: Option<Receiver<VolumeChange>>) -> Self {
         Self {
             next_id: Some(exports.len() as u16 + 1),
-            exports: (1..).zip(exports).collect(),
+            exports: (1..).zip(exports.into_iter().map(Arc::new)).collect(),
             volumes: HashMap::new(),
             live: changes.is_some(),
             changes,
@@ -273,7 +275,7 @@ impl Drives {
                     self.next_id = id.checked_add(1);
                     println!("USB volume available: {} ({device})", export.name);
                     self.volumes.insert(device, id);
-                    self.exports.insert(id, export);
+                    self.exports.insert(id, Arc::new(export));
                 }
                 Ok(VolumeChange::Unmounted(device)) => self.remove(&device),
                 Err(TryRecvError::Empty) => break,
@@ -452,6 +454,31 @@ struct Stats {
     resends: u64,
 }
 
+struct Player<'a> {
+    name: &'a str,
+    hello_setup: [u8; 8],
+    overlays: HashMap<u16, Overlay>,
+    stats: Stats,
+    reported: Instant,
+}
+
+impl<'a> Player<'a> {
+    fn new(name: &'a str) -> Self {
+        // Keep the handshake ID during transport retries. A new player session
+        // tells the firmware to discard any mount backed by an old overlay.
+        let mut hello_setup = HELLO;
+        let session = RandomState::new().hash_one(std::process::id()) as u32;
+        hello_setup[2..6].copy_from_slice(&session.to_le_bytes());
+        Self {
+            name,
+            hello_setup,
+            overlays: HashMap::new(),
+            stats: Stats::default(),
+            reported: Instant::now(),
+        }
+    }
+}
+
 fn reply(
     link: &impl Transport,
     ep: &Endpoints,
@@ -471,29 +498,73 @@ fn serve_request(
     relay: &impl Transport,
     ep: &Endpoints,
     version: u8,
-    drives: &mut Drives,
+    drives: &Mutex<Drives>,
     request: Request,
-    stats: &mut Stats,
+    player: &mut Player<'_>,
 ) -> io::Result<()> {
-    if request.kind == CMD_LIST
-        && version == 2
-        && (request.drive == 0 || (request.drive == LIVE_LIST && drives.live))
-        && request.offset == 0
-        && request.length as usize == LIST_BYTES
-    {
-        let list = catalogue(drives, request.drive == LIVE_LIST);
-        return reply(relay, ep, request.handle, 0, &list);
-    }
     if request.length > MAX_TRANSFER {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "link request exceeds transfer limit",
         ));
     }
-    let export = match (version, request.drive) {
-        (1, 0) => drives.exports.get_mut(&1),
-        (2, 1..) => drives.exports.get_mut(&request.drive),
-        _ => None,
+    let stats = &mut player.stats;
+    let name = player.name;
+    let mut write_data = Vec::new();
+    if request.kind == CMD_WRITE {
+        // Consume the payload even for invalid writes. The shared catalogue is
+        // only consulted once all packets arrive, so ejections can proceed.
+        write_data.reserve_exact(request.length as usize);
+        while write_data.len() < request.length as usize {
+            let packet = match relay.bulk_packet(Instant::now() + DATA_GAP) {
+                Err(error) if error.kind() == ErrorKind::TimedOut => {
+                    stats.resends += 1;
+                    return Err(io::Error::new(
+                        ErrorKind::Interrupted,
+                        "write data stopped short",
+                    ));
+                }
+                packet => packet?,
+            };
+            if packet.is_empty() || write_data.len() + packet.len() > request.length as usize {
+                stats.resends += 1;
+                return Err(io::Error::new(
+                    ErrorKind::Interrupted,
+                    format!(
+                        "write data from the deck does not match its request \
+                         ({} of {} bytes, then a {}-byte packet)",
+                        write_data.len(),
+                        request.length,
+                        packet.len()
+                    ),
+                ));
+            }
+            write_data.extend_from_slice(&packet);
+        }
+    }
+    let drive = match (version, request.drive) {
+        (1, 0) => 1,
+        (2, drive) => drive,
+        _ => 0,
+    };
+    let export = {
+        let mut drives = drives.lock().unwrap();
+        drives.refresh();
+        player
+            .overlays
+            .retain(|id, _| drives.exports.contains_key(id));
+        if request.kind == CMD_LIST
+            && version == 2
+            && (request.drive == 0 || (request.drive == LIVE_LIST && drives.live))
+            && request.offset == 0
+            && request.length as usize == LIST_BYTES
+        {
+            let list = catalogue(&drives, request.drive == LIVE_LIST);
+            drop(drives);
+            return reply(relay, ep, request.handle, 0, &list);
+        }
+        // Release the catalogue before reading the backing or talking to USB.
+        drives.exports.get(&drive).cloned()
     };
     let aligned =
         request.offset.is_multiple_of(SECTOR) && u64::from(request.length).is_multiple_of(SECTOR);
@@ -509,13 +580,17 @@ fn serve_request(
             if !in_range {
                 stats.errors += 1;
                 eprintln!(
-                    "link: read outside export {} at sector {first} ({count} sectors)",
+                    "{name}: read outside export {} at sector {first} ({count} sectors)",
                     request.drive
                 );
                 return reply(relay, ep, request.handle, EIO, &[]);
             }
             let mut data = vec![0; request.length as usize];
-            if export.unwrap().read(first, &mut data).is_err() {
+            if export
+                .unwrap()
+                .read(first, &mut data, player.overlays.get(&drive))
+                .is_err()
+            {
                 stats.errors += 1;
                 return reply(relay, ep, request.handle, EIO, &[]);
             }
@@ -524,53 +599,17 @@ fn serve_request(
         }
         CMD_WRITE => {
             stats.writes += 1;
-            // The data follows the request whatever happens to it. When it stops
-            // short (a datagram lost in the emulator's relay), a new hello makes
-            // the deck send the request again.
-            let mut data = Vec::with_capacity(request.length as usize);
-            while data.len() < request.length as usize {
-                let packet = match relay.bulk_packet(Instant::now() + DATA_GAP) {
-                    Err(error) if error.kind() == ErrorKind::TimedOut => {
-                        stats.resends += 1;
-                        stats.writes -= 1; // counted again when it comes back
-                        return Err(io::Error::new(
-                            ErrorKind::Interrupted,
-                            "write data stopped short",
-                        ));
-                    }
-                    packet => packet?,
-                };
-                if packet.is_empty() || data.len() + packet.len() > request.length as usize {
-                    // Out of step with the deck (a packet lost or repeated
-                    // around a hello): a new hello makes it post the write again.
-                    stats.resends += 1;
-                    stats.writes -= 1;
-                    return Err(io::Error::new(
-                        ErrorKind::Interrupted,
-                        format!(
-                            "write data from the deck does not match its request \
-                             ({} of {} bytes, then a {}-byte packet)",
-                            data.len(),
-                            request.length,
-                            packet.len()
-                        ),
-                    ));
-                }
-                data.extend_from_slice(&packet);
-            }
             if !in_range {
                 stats.errors += 1;
                 eprintln!(
-                    "link: write outside export {} at sector {first} ({count} sectors)",
+                    "{name}: write outside export {} at sector {first} ({count} sectors)",
                     request.drive
                 );
                 return reply(relay, ep, request.handle, EIO, &[]);
             }
-            let export = export.unwrap();
-            for (i, sector) in data.chunks_exact(SECTOR as usize).enumerate() {
-                export
-                    .overlay
-                    .insert(first + i as u64, sector.try_into().unwrap());
+            let overlay = player.overlays.entry(drive).or_default();
+            for (i, sector) in write_data.chunks_exact(SECTOR as usize).enumerate() {
+                overlay.insert(first + i as u64, sector.try_into().unwrap());
             }
             stats.write_bytes += u64::from(request.length);
             reply(relay, ep, request.handle, 0, &[])
@@ -599,7 +638,7 @@ fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<V
 pub fn serve(paths: &[(&Path, Option<&str>)], port: u16) -> io::Result<()> {
     let exports = open_exports(paths, false)?;
     let socket = listen(port)?;
-    serve_with(Drives::new(exports, None), |_| {
+    serve_with(Drives::new(exports, None), || {
         Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
     })
 }
@@ -640,12 +679,12 @@ pub fn fixture(port: u16) -> io::Result<()> {
         }
     });
     let socket = listen(port)?;
-    serve_with(drives, |_| {
+    serve_with(drives, || {
         Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(120))
     })
 }
 
-/// Serve exports to a deck plugged into this computer's USB.
+/// Serve the same exports to every deck plugged into this computer's USB.
 pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<()> {
     let exports = open_exports(paths, auto_usb)?;
     let changes = if auto_usb {
@@ -661,17 +700,18 @@ pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<
     } else {
         None
     };
-    serve_with(Drives::new(exports, changes), |drives| {
-        UsbLink::wait(Instant::now() + Duration::from_secs(365 * 86400), || {
-            drives.refresh()
-        })
-    })
+    let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
+    let library = Arc::clone(&drives);
+    UsbLink::serve_all(
+        || drives.lock().unwrap().refresh(),
+        move |link, name| serve_player(link, &library, &mut Player::new(name)),
+    )
 }
 
 /// Asks the deck for its link state (usbb_link 1.36 and later; word 14 is
 /// the last timeout's request state in 1.36, pipe fixes:resets from 1.37) and logs it,
 /// after a transfer stalled. Older builds stall the request; nothing is logged.
-fn log_deck_state(relay: &impl Transport) {
+fn log_deck_state(relay: &impl Transport, name: &str) {
     const NAMES: [&str; 15] = [
         "pipe4ctr:pipe5ctr",
         "cfifosel:cfifoctr",
@@ -701,122 +741,244 @@ fn log_deck_state(relay: &impl Transport) {
         .zip(NAMES)
         .map(|(w, name)| format!("{name} {:08x}", u32::from_be_bytes(w.try_into().unwrap())))
         .collect::<Vec<_>>();
-    eprintln!("link: deck state: {}", words.join(", "));
+    eprintln!("{name}: deck state: {}", words.join(", "));
 }
 
 fn serve_with<T: Transport>(
-    mut drives: Drives,
-    mut connect: impl FnMut(&mut Drives) -> io::Result<T>,
+    drives: Drives,
+    mut connect: impl FnMut() -> io::Result<T>,
 ) -> io::Result<()> {
-    // Keep retries in one session. A relaunched bridge has a new drive table
-    // and must never receive requests from the volume mounted in the old one.
-    let mut hello_setup = HELLO;
-    let session = RandomState::new().hash_one(std::process::id()) as u32;
-    hello_setup[2..6].copy_from_slice(&session.to_le_bytes());
-    let mut stats = Stats::default();
-    let mut reported = Instant::now();
+    let drives = Mutex::new(drives);
+    let mut player = Player::new("link");
     loop {
-        let relay = connect(&mut drives)?;
-        let mut stalled_hello = false;
-        let result = 'attached: loop {
-            let mut bad_hellos = 0;
-            let (version, ep) = loop {
-                // The hello also makes the deck send a pending request again.
-                let hello = relay.reset().and_then(|()| {
-                    relay.control_in(hello_setup, Instant::now() + Duration::from_secs(10))
-                });
-                match hello {
-                    Ok(reply) => match parse_hello(&reply) {
-                        Ok(ep) => break ep,
-                        // Seen once right after the computer configured the deck.
-                        Err(error) if bad_hellos < BAD_HELLO_RETRIES => {
-                            bad_hellos += 1;
-                            eprintln!(
-                                "link: {error} ({} bytes: {:02x?}), saying hello again",
-                                reply.len(),
-                                &reply[..reply.len().min(8)]
-                            );
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        Err(error) => {
-                            break 'attached io::Error::new(
-                                error.kind(),
-                                format!("{error}: {:02x?}", &reply[..reply.len().min(8)]),
-                            )
-                        }
-                    },
-                    // A stall: the firmware without the mod, or not ready yet.
-                    Err(error) if error.kind() == ErrorKind::Other => {
-                        if !stalled_hello {
-                            eprintln!("link: no hello yet ({error}), still trying");
-                            stalled_hello = true;
-                        }
+        let relay = connect()?;
+        match serve_player(&relay, &drives, &mut player) {
+            Err(error) if error.kind() == ErrorKind::ConnectionAborted => {
+                println!("CDJ-850 detached; waiting for it again");
+            }
+            result => return result,
+        }
+    }
+}
+
+fn serve_player(
+    relay: &impl Transport,
+    drives: &Mutex<Drives>,
+    player: &mut Player<'_>,
+) -> io::Result<()> {
+    let name = player.name;
+    let mut stalled_hello = false;
+    'attached: loop {
+        let mut bad_hellos = 0;
+        let (version, ep) = loop {
+            // The hello also makes the deck send a pending request again.
+            let hello = relay.reset().and_then(|()| {
+                relay.control_in(player.hello_setup, Instant::now() + Duration::from_secs(10))
+            });
+            match hello {
+                Ok(reply) => match parse_hello(&reply) {
+                    Ok(ep) => break ep,
+                    // Seen once right after the computer configured the deck.
+                    Err(error) if bad_hellos < BAD_HELLO_RETRIES => {
+                        bad_hellos += 1;
+                        eprintln!(
+                            "{name}: {error} ({} bytes: {:02x?}), saying hello again",
+                            reply.len(),
+                            &reply[..reply.len().min(8)]
+                        );
                         std::thread::sleep(Duration::from_millis(200));
                     }
-                    Err(error) => break 'attached error,
+                    Err(error) => {
+                        return Err(io::Error::new(
+                            error.kind(),
+                            format!("{error}: {:02x?}", &reply[..reply.len().min(8)]),
+                        ));
+                    }
+                },
+                // A stall: the firmware without the mod, or not ready yet.
+                Err(error) if error.kind() == ErrorKind::Other => {
+                    if !stalled_hello {
+                        eprintln!("{name}: no hello yet ({error}), still trying");
+                        stalled_hello = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
                 }
-            };
-            if let Err(error) = relay.start(&ep) {
-                break 'attached error;
+                Err(error) => return Err(error),
             }
-            println!(
-                "link: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
-                ep.bulk_in, ep.bulk_out
-            );
-            loop {
-                match relay.bulk_packet(Instant::now() + Duration::from_secs(5)) {
-                    Ok(packet) => {
-                        drives.refresh();
-                        let served = parse_request(&packet).and_then(|request| {
-                            serve_request(&relay, &ep, version, &mut drives, request, &mut stats)
-                        });
-                        match served {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == ErrorKind::Interrupted => {
-                                eprintln!("link: {error}, saying hello again");
-                                log_deck_state(&relay);
-                                continue 'attached;
-                            }
-                            Err(error) => break 'attached error,
-                        }
-                    }
-                    Err(error) if error.kind() == ErrorKind::TimedOut => drives.refresh(),
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {
-                        eprintln!("link: {error}, saying hello again");
-                        log_deck_state(&relay);
-                        continue 'attached;
-                    }
-                    Err(error) => break 'attached error,
+        };
+        relay.start(&ep)?;
+        println!(
+            "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
+            ep.bulk_in, ep.bulk_out
+        );
+        loop {
+            let result = match relay.bulk_packet(Instant::now() + Duration::from_secs(5)) {
+                Ok(packet) => parse_request(&packet).and_then(|request| {
+                    serve_request(relay, &ep, version, drives, request, player)
+                }),
+                Err(error) if error.kind() == ErrorKind::TimedOut => {
+                    drives.lock().unwrap().refresh();
+                    Ok(())
                 }
-                if reported.elapsed() >= Duration::from_secs(5) {
-                    reported = Instant::now();
-                    println!(
-                        "link: {} reads ({} KiB), {} writes ({} KiB), {} errors, {} resends, {} sectors in the overlay",
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    eprintln!("{name}: {error}, saying hello again");
+                    log_deck_state(relay, name);
+                    continue 'attached;
+                }
+                Err(error) => return Err(error),
+            }
+            if player.reported.elapsed() >= Duration::from_secs(5) {
+                player.reported = Instant::now();
+                let stats = &player.stats;
+                println!(
+                        "{name}: {} reads ({} KiB), {} writes ({} KiB), {} errors, {} resends, {} sectors in the overlay",
                         stats.reads,
                         stats.read_bytes / 1024,
                         stats.writes,
                         stats.write_bytes / 1024,
                         stats.errors,
                         stats.resends,
-                        drives.exports
-                            .values()
-                            .map(|export| export.overlay.len())
-                            .sum::<usize>()
+                        player.overlays.values().map(HashMap::len).sum::<usize>()
                     );
-                }
             }
-        };
-        if result.kind() == ErrorKind::ConnectionAborted {
-            println!("CDJ-850 detached; waiting for it again");
-            continue;
         }
-        return Err(result);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn players_share_the_export_with_independent_io_and_overlays() {
+        use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
+
+        struct TestLink {
+            requests: Receiver<Vec<u8>>,
+            ready: Sender<()>,
+            replies: SyncSender<Vec<u8>>,
+        }
+
+        impl Transport for TestLink {
+            fn reset(&self) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn control_in(&self, _: [u8; 8], _: Instant) -> io::Result<Vec<u8>> {
+                Ok(b"UDJL\x02\x85\x04".to_vec())
+            }
+
+            fn start(&self, _: &Endpoints) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn bulk_packet(&self, deadline: Instant) -> io::Result<Vec<u8>> {
+                self.requests
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(|error| match error {
+                        RecvTimeoutError::Timeout => ErrorKind::TimedOut.into(),
+                        RecvTimeoutError::Disconnected => ErrorKind::ConnectionAborted.into(),
+                    })
+            }
+
+            fn send(&self, _: u8, data: &[u8]) -> io::Result<()> {
+                self.ready
+                    .send(())
+                    .map_err(|_| ErrorKind::ConnectionAborted)?;
+                self.replies
+                    .send(data.to_vec())
+                    .map_err(|_| ErrorKind::ConnectionAborted.into())
+            }
+        }
+
+        struct TestDeck {
+            requests: Sender<Vec<u8>>,
+            ready: Receiver<()>,
+            replies: Receiver<Vec<u8>>,
+        }
+
+        impl TestDeck {
+            fn request(&self, kind: u16, drive: u16, length: usize, payload: &[u8]) {
+                let mut packet = Vec::new();
+                packet.extend(REQUEST_MAGIC.to_be_bytes());
+                packet.extend(drive.to_be_bytes());
+                packet.extend(kind.to_be_bytes());
+                packet.extend(1u64.to_be_bytes()); // Same handle on both decks.
+                packet.extend(0u64.to_be_bytes()); // Sector zero.
+                packet.extend((length as u32).to_be_bytes());
+                self.requests.send(packet).unwrap();
+                if !payload.is_empty() {
+                    self.requests.send(payload.to_vec()).unwrap();
+                }
+                self.ready.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+
+            fn reply(&self) -> Vec<u8> {
+                let reply = self.replies.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(&reply[..4], &REPLY_MAGIC.to_be_bytes());
+                assert_eq!(&reply[4..8], &[0; 4]);
+                assert_eq!(&reply[8..16], &1u64.to_be_bytes());
+                reply[16..].to_vec()
+            }
+        }
+
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
+        let export = Export::open(path, Some("Shared library")).unwrap();
+        let mut original = [0; SECTOR as usize];
+        export.read(0, &mut original, None).unwrap();
+        let drives = &Mutex::new(Drives::new(vec![export], None));
+        let sector = SECTOR as usize;
+
+        std::thread::scope(|scope| {
+            let connect = |name| {
+                let (requests, incoming) = channel();
+                let (outgoing, replies) = sync_channel(0);
+                let (ready_signal, ready) = channel();
+                scope.spawn(move || {
+                    let link = TestLink {
+                        requests: incoming,
+                        replies: outgoing,
+                        ready: ready_signal,
+                    };
+                    let result = serve_player(&link, drives, &mut Player::new(name));
+                    assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
+                });
+                TestDeck {
+                    requests,
+                    ready,
+                    replies,
+                }
+            };
+
+            let first = connect("first player");
+            first.request(CMD_LIST, 0, LIST_BYTES, &[]);
+            let list = first.reply();
+            let second = connect("second player");
+            second.request(CMD_LIST, 0, LIST_BYTES, &[]);
+            assert_eq!(second.reply(), list);
+
+            first.request(CMD_READ, 1, sector, &[]); // Leave this reply waiting on USB.
+            second.request(CMD_READ, 1, sector, &[]);
+            assert_eq!(second.reply(), original);
+            assert_eq!(first.reply(), original);
+
+            first.request(CMD_WRITE, 1, sector, &vec![7; sector]);
+            assert!(first.reply().is_empty());
+            first.request(CMD_READ, 1, sector, &[]);
+            assert_eq!(first.reply(), vec![7; sector]);
+            drop(first);
+
+            second.request(CMD_READ, 1, sector, &[]);
+            assert_eq!(second.reply(), original);
+            let reconnected = connect("first player");
+            reconnected.request(CMD_READ, 1, sector, &[]);
+            assert_eq!(reconnected.reply(), original);
+        });
+    }
 
     #[test]
     fn hotplug_keeps_source_ids_bound_to_the_original_volume() {
@@ -828,7 +990,6 @@ mod tests {
                 ),
                 base: 0,
                 sectors: 1,
-                overlay: HashMap::new(),
             }
         }
 
@@ -847,13 +1008,6 @@ mod tests {
         assert_eq!(list[0], 3);
         let second = 4 + 2 * DRIVE_BYTES;
         assert_eq!(&list[second..second + 3], &[COMPUTER_DRIVE, 0, 1]);
-        drives
-            .exports
-            .get_mut(&255)
-            .unwrap()
-            .overlay
-            .insert(0, [7; SECTOR as usize]);
-
         sender
             .send(VolumeChange::Unmounted("disk4s1".into()))
             .unwrap();
@@ -867,7 +1021,6 @@ mod tests {
         assert!(!drives.exports.contains_key(&255));
         assert_eq!(drives.exports[&256].name, "Second");
         assert_eq!(drives.exports[&257].name, "Replacement");
-        assert!(drives.exports[&257].overlay.is_empty());
 
         drop(sender);
         drives.refresh();
