@@ -6,11 +6,12 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 
 from check_usbb_link import ROOT, TICK_MS, boot, free_udp_port, tbl
-from check_usbb_phase import PLAY_FRAME, load
+from check_usbb_phase import load, PLAY_FRAME
 
 DRIVE, TITLE = "SHARED FIXTURE", "GRID128"
 MEMORY = 0x0CE649D4
@@ -41,15 +42,94 @@ def recall(deck, cue):
     raise AssertionError(f"Unable to recall {cue}")
 
 
+def partition_offset(image):
+    data = Path(image).read_bytes()[:512]
+    for index in range(4):
+        entry = data[446 + 16 * index:446 + 16 * (index + 1)]
+        if entry[4]:
+            return struct.unpack_from("<I", entry, 8)[0] * 512
+    return 0
+
+
+def files(image):
+    from pyfatfs.PyFatFS import PyFatFS
+
+    fs = PyFatFS(str(image), read_only=True, offset=partition_offset(image))
+    result = {}
+
+    def walk(path):
+        for info in fs.scandir(path):
+            full = path.rstrip("/") + "/" + info.name
+            if info.is_dir:
+                walk(full)
+            else:
+                result[full] = fs.getbytes(full)
+
+    walk("/")
+    return result
+
+
+def find_anlz(all_files, title):
+    matches = [
+        path for path, data in all_files.items()
+        if path.upper().endswith(".DAT") and title.encode("utf-16-be") in data
+    ]
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
+def memory_cues(data):
+    offset = struct.unpack_from(">I", data, 4)[0]
+    while offset + 12 <= len(data):
+        tag = data[offset:offset + 4]
+        header, length = struct.unpack_from(">II", data, offset + 4)
+        if length == 0:
+            break
+        if tag == b"PCOB" and struct.unpack_from(">I", data, offset + 12)[0] == 0:
+            count = struct.unpack_from(">H", data, offset + 18)[0]
+            cursor = offset + header
+            result = set()
+            for _ in range(count):
+                typ = data[cursor + 0x1C]
+                divisor = struct.unpack_from(">H", data, cursor + 0x1E)[0]
+                time = struct.unpack_from(">I", data, cursor + 0x20)[0]
+                end = struct.unpack_from(">I", data, cursor + 0x24)[0]
+                frames = lambda units: units * 75 // divisor
+                result.add((1 if typ == 2 else 0, frames(time),
+                            frames(end) if typ == 2 else 0))
+                cursor += struct.unpack_from(">I", data, cursor + 8)[0]
+            return result
+        offset += length
+    return set()
+
+
+def close_cues(left, right):
+    remaining = list(right)
+    for cue in left:
+        for index, other in enumerate(remaining):
+            if (cue[0] == other[0] and abs(cue[1] - other[1]) <= 1
+                    and (not cue[0] or abs(cue[2] - other[2]) <= 1)):
+                remaining.pop(index)
+                break
+        else:
+            return False
+    return not remaining
+
+
 def check(args):
     ports = [free_udp_port()]
     while len(ports) < 2:
         port = free_udp_port()
         if port != ports[0]:
             ports.append(port)
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    source_image = args.stick
+    args.stick = args.work_dir / "stick.img"
+    shutil.copyfile(source_image, args.stick)
     with args.stick.open("rb") as stream:
         original = hashlib.file_digest(stream, "sha256").digest()
-    args.work_dir.mkdir(parents=True, exist_ok=True)
+    before_image = args.work_dir / "before.img"
+    shutil.copyfile(args.stick, before_image)
     with (args.work_dir / "bridge.log").open("w") as log, ExitStack() as stack:
         bridge = subprocess.Popen(
             [args.bridge, "link", "--port", str(ports[0]), "--port", str(ports[1]),
@@ -58,19 +138,22 @@ def check(args):
         )
         stack.callback(bridge.wait, 5)
         stack.callback(bridge.terminate)
-        decks = []
-        for index, port in enumerate(ports, 1):
-            deck = stack.enter_context(boot(
-                args, args.stick, port, "6000:usb:300,6050:pc:300",
-                icount=args.icount,
-                extra_env={"CDJ_PANEL_KEYSOCK": f"shared-deck-{port}",
-                           "CDJ850_SCIF1_CAPTURE": str(args.work_dir / f"deck-{index}.scif1")},
-            ))
-            decks.append(deck)
-        first, second = decks
+        first = stack.enter_context(boot(
+            args, args.stick, ports[0], "6000:usb:300,6050:pc:300",
+            icount=args.icount,
+            extra_env={"CDJ_PANEL_KEYSOCK": f"shared-deck-{ports[0]}",
+                       "CDJ850_SCIF1_CAPTURE": str(args.work_dir / "deck-1.scif1")},
+        ))
         load(first, DRIVE, TITLE)
         started = first.rw(TICK_MS)
+        second = stack.enter_context(boot(
+            args, args.stick, ports[1], "6000:usb:300,6050:pc:300",
+            icount=args.icount,
+            extra_env={"CDJ_PANEL_KEYSOCK": f"shared-deck-{ports[1]}",
+                       "CDJ850_SCIF1_CAPTURE": str(args.work_dir / "deck-2.scif1")},
+        ))
         load(second, DRIVE, TITLE)
+        decks = [first, second]
         second.press("play")
         second.wait("second deck paused", lambda: second.rb(tbl.STATE_USB) != 3)
         initial = cues(first)
@@ -119,10 +202,74 @@ def check(args):
         for deck in decks:
             for counter in ("timeouts", "errors", "rx_bad", "mount_error"):
                 assert deck.link(counter) == 0, f"nonzero link counter {counter}"
-    with args.stick.open("rb") as stream:
-        assert hashlib.file_digest(stream, "sha256").digest() == original
-    print("PASS both decks completed without link errors and the source image hash stayed identical",
+        final_cues = cues(first)
+
+    before_files = files(before_image)
+    after_files = files(args.stick)
+    changed = {
+        path for path in set(before_files) | set(after_files)
+        if before_files.get(path) != after_files.get(path)
+    }
+    anlz = find_anlz(after_files, TITLE)
+    assert changed == {anlz}, changed
+    persisted = memory_cues(after_files[anlz])
+    assert close_cues(final_cues, persisted) and close_cues(persisted, final_cues), (
+        final_cues, persisted)
+    assert hashlib.sha256(args.stick.read_bytes()).digest() != original
+    print("PASS the source image changed only in the track ANLZ and holds the final cues",
           flush=True)
+
+    port = free_udp_port()
+    with (args.work_dir / "restart-bridge.log").open("w") as log:
+        restart_bridge = subprocess.Popen(
+            [args.bridge, "link", "--port", str(port),
+             "--drive", f"{DRIVE}={args.stick}"],
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            with boot(args, args.stick, port, "6000:usb:300,6050:pc:300",
+                      icount=args.icount,
+                      extra_env={"CDJ_PANEL_KEYSOCK": f"restart-deck-{port}"}) as deck:
+                load(deck, DRIVE, TITLE)
+                loaded = cues(deck)
+                assert close_cues(loaded, final_cues) and close_cues(final_cues, loaded), (
+                    loaded, final_cues)
+                persisted_point = next(
+                    cue for cue in loaded if cue[0] == 0 and abs(cue[1] - point[1]) <= 1)
+                recall(deck, persisted_point)
+        finally:
+            restart_bridge.terminate()
+            restart_bridge.wait(timeout=5)
+    print("PASS the persisted point and the other cues survive a bridge restart", flush=True)
+
+    read_only = args.work_dir / "read-only.img"
+    shutil.copyfile(source_image, read_only)
+    read_only.chmod(0o444)
+    read_only_hash = hashlib.sha256(read_only.read_bytes()).digest()
+    port = free_udp_port()
+    with (args.work_dir / "read-only-bridge.log").open("w") as log:
+        read_only_bridge = subprocess.Popen(
+            [args.bridge, "link", "--port", str(port),
+             "--drive", f"{DRIVE}={read_only}"],
+            stdout=log, stderr=subprocess.STDOUT,
+        )
+        try:
+            with boot(args, read_only, port, "6000:usb:300,6050:pc:300",
+                      icount=args.icount,
+                      extra_env={"CDJ_PANEL_KEYSOCK": f"read-only-deck-{port}"}) as deck:
+                load(deck, DRIVE, TITLE)
+                initial = cues(deck)
+                deck.press("memory")
+                deck.wait("read-only cue shared locally",
+                          lambda: len(cues(deck)) == len(initial) + 1)
+        finally:
+            read_only_bridge.terminate()
+            read_only_bridge.wait(timeout=5)
+    assert hashlib.sha256(read_only.read_bytes()).digest() == read_only_hash
+    log_text = (args.work_dir / "read-only-bridge.log").read_text()
+    assert "source is read-only" in log_text, log_text[-1000:]
+    read_only.chmod(0o644)
+    print("PASS a read-only source shares the edit live and stays byte-identical", flush=True)
 
 
 if __name__ == "__main__":

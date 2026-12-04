@@ -112,6 +112,8 @@ cargo build --locked
   --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
 ```
 
+`tools/check_usbb_shared_media.py` copies the stick it is given, saves and deletes cues on two decks, verifies that only the track's `ANLZ0000.DAT` changed, and restarts the bridge to confirm the cues persist. Its source image stays untouched.
+
 `tools/check_usb_hotplug.py` uses the same flash and map. It inserts sticks into an empty selector, ejects a source above the highlighted one, pulls the playing source and reinserts a stick under a reused BSD device name. The test drives the debug bridge's `fixture` command, where stdin lines stand in for Disk Arbitration events.
 
 ```sh
@@ -135,7 +137,7 @@ Run one bridge process for the library, then connect each CDJ-850's rear USB-B p
 cargo run --locked --release -- link-usb /tmp/cdj850-export.img
 ```
 
-Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. With firmware and a bridge that support shared edits, **MEMORY** and **DELETE** share saved memory cues and loops with other decks on that export. The Browse mod shares the played marker after 60 seconds of playback. Shared edits last until the export is removed or the bridge exits. The source export is read-only. Other block writes go to each deck's temporary overlay and disappear when its USB session ends.
+Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. **MEMORY** and **DELETE** share saved memory cues and loops live, and the bridge writes them to the track's `PIONEER/USBANLZ/.../ANLZ0000.DAT` as a CDJ-850 does on USB-A. That write is one coordinated bridge write per export, never a deck's raw FAT write; the source is no longer read-only. A read-only image or stick is served read-only and the bridge warns that edits stay in memory. Played markers remain session-shared, hot cues are unchanged, and every other block write stays in each deck's temporary overlay.
 
 ### Compare beat phase on two CDJ-850s
 
@@ -195,7 +197,7 @@ sudo ./target/release/cdj850-bridge link-usb
 
 Connect each deck's rear USB-B port and press **USB+PC** on each. Plug FAT-formatted sticks with 512-byte sectors and a legacy rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) into the Mac. The current `usbb_link` firmware refreshes each deck's selector as macOS mounts or ejects sticks. With older drive-selector firmware, leave and reenter USB+PC mode to reload the list. The bridge can stay running either way.
 
-The deck mounts one source at a time. Return to the selector with **BACK** from the top-level rekordbox menu before ejecting the active stick. If the active stick disappears, the updated firmware returns to the selector; if it was playing, Browse reopens by itself once the next stick finishes mounting. Deck writes are held in memory. Keep the export unchanged on the Mac while the deck has it open.
+The deck mounts one source at a time. Return to the selector with **BACK** from the top-level rekordbox menu before ejecting the active stick. If the active stick disappears, the updated firmware returns to the selector; if it was playing, Browse reopens by itself once the next stick finishes mounting. Saving a memory cue or loop writes the track's ANLZ file on the stick through the macOS mount point; the bridge rechecks the disk's media ID and mount path before each write. Stop the bridge and eject the stick before removing it.
 
 Add `--auto-usb` when combining automatic detection with explicit images, for example `sudo ./target/release/cdj850-bridge link-usb --auto-usb /tmp/cdj850-export.img`. Images and sticks share the eight-entry selector.
 
@@ -203,7 +205,7 @@ Add `--auto-usb` when combining automatic detection with explicit images, for ex
 
 1. **Keep the FAT volume and switch its backing transport.** The current browser resolves tracks through `export.pdb` and loads their analysis and audio through the same mounted filesystem. The block I/O adapter is the volume's driver function at `vol+0x18`, the stock SCSI dispatcher `0x0C01D2BC`. Both FAT and HFS+ read through it. A payload driver can mount the USB-B medium as drive `C` by replaying the stock attach sequence in `usbh_msc_attach_drive` (`0x0C01CC54`), so the stock USB source UI works unchanged. The 850 stays electrically in USB device mode. The `usbb_ramdisk` mod checks this in the emulator. With USB-A empty, it mounts a FAT image from RAM as drive `C` through a payload driver, and the deck selects USB, loads and plays from it. See [the block layer notes](docs/cdj850-block-layer.md) for the addresses, the mount sequence and how to rerun the check.
 2. **Extend the sector proof to a deck-initiated read transport.** Both ports share one USB controller. On **USB+PC**, the mod switches it to the rear port and keeps the deck in player mode. The mod adds vendor interface 5 with bulk OUT `0x04` and bulk IN `0x85`. After the app's hello on EP0, the deck sends its catalogue and NBD requests on bulk IN, and the replies come back on bulk OUT. The `link-usb` command uses the same protocol over a cable through [nusb](https://github.com/kevinmehall/nusb).
-3. **Mount and exercise native playback.** Feed the same image used by the NBD setup to the USB-B implementation. Preserve `PQTZ` and the waveform tags in `ANLZ` files byte for byte. `bpm_decimals` uses the firmware's current grid beat and pitch. The waveform mod gets its moving detail from decoded PCM and uses analysis for fallback and beat markers. Match the same playlist, loaded title, BPM, waveform and cue position in both runs. The bridge keeps firmware writes in a disposable overlay for each deck.
+3. **Mount and exercise native playback.** Feed the same image used by the NBD setup to the USB-B implementation. Preserve `PQTZ` and the waveform tags in `ANLZ` files byte for byte. `bpm_decimals` uses the firmware's current grid beat and pitch. The waveform mod gets its moving detail from decoded PCM and uses analysis for fallback and beat markers. Match the same playlist, loaded title, BPM, waveform and cue position in both runs. The bridge keeps ordinary firmware writes in a disposable overlay for each deck; the shared memory-cue ANLZ write is the one coordinated source write.
 4. **Measure random reads.** Start with 8 KiB reads and verify a memory cue jump and repeated jog seeks. Record load time, cue time and audio underruns. Test disconnect during a read and a clean remount. Profile the resulting firmware workload with the SH7263 cache model. Then repeat these on the physical deck with `link-usb`.
 
 The first USB-B playback milestone is a title from a computer-hosted playlist loaded, played and cued using the deck's controls, with the grid BPM and waveform visible. LAN integration can use the same host-side media backend after that milestone.
