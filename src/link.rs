@@ -6,7 +6,8 @@
 //! (`0xc0`/`0x5b`, 64 bytes), which also tells it the endpoints. The deck's block
 //! driver then sends one NBD request at a time on bulk IN, a 28-byte packet followed
 //! by a write's data, and the app sends the NBD simple reply, with a read's data, to
-//! bulk OUT. Writes go to an in-memory overlay, so the export file is never changed.
+//! bulk OUT. Ordinary writes go to an in-memory overlay. The shared memory-cue
+//! ANLZ write is the exception: the bridge rewrites that one section on the source.
 //!
 //! Two transports carry it: the emulator's UDP relay, and a real USB cable (nusb).
 use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
@@ -1365,5 +1366,60 @@ mod tests {
         assert_eq!(parse_hello(&hello).unwrap().0, 2);
         hello[4] = 3;
         assert!(parse_hello(&hello).is_err());
+    }
+
+    #[test]
+    fn image_export_write_cues_updates_the_anlz() {
+        let path = std::env::temp_dir().join(format!(
+            "usbdjlink-image-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, crate::fat::tests::sample_anlz_image()).unwrap();
+        let export = Export::open(&path, Some("Persist test")).unwrap();
+        export
+            .write_cues(
+                "C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT",
+                &[[0, 100, 0, 0, 0, 0, 0]],
+            )
+            .unwrap();
+        let device =
+            crate::fat::FileDevice::new(File::open(&path).unwrap(), 0, 4 * 1024 * 1024).unwrap();
+        let volume = fat::Volume::new(device).unwrap();
+        let data = volume
+            .read_file("PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT")
+            .unwrap();
+        assert_eq!(&data[..4], b"PMAI");
+        assert_eq!(&data[28..32], b"PCOB");
+        assert_eq!(u16::from_be_bytes(data[46..48].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(data[8..12].try_into().unwrap()), data.len() as u32);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mount_write_replaces_the_file_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "usbdjlink-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("ANLZ0000.DAT");
+        std::fs::write(&target, b"old").unwrap();
+        write_mount(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("usbdjlink-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

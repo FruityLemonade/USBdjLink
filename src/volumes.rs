@@ -99,9 +99,23 @@ pub(crate) struct Volume {
     pub(crate) path: std::path::PathBuf,
 }
 
+fn mount_source(path: &Path) -> Option<String> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let source = unsafe { CStr::from_ptr(stat.f_mntfromname.as_ptr()) };
+    Some(source.to_string_lossy().into_owned())
+}
+
 impl Volume {
     pub(crate) fn check(&self) -> io::Result<()> {
-        if media_id(&self.bsd) != Some(self.id) || !self.path.is_dir() {
+        let expected = format!("/dev/{}", self.bsd.to_string_lossy());
+        if media_id(&self.bsd) != Some(self.id)
+            || !self.path.is_dir()
+            || mount_source(&self.path).as_deref() != Some(expected.as_str())
+        {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 "USB volume was removed or remounted",
@@ -225,7 +239,9 @@ impl Watcher {
         }
         let path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
-        if !path.join("PIONEER/rekordbox/export.pdb").is_file() {
+        if !path.join("PIONEER/rekordbox/export.pdb").is_file()
+            && !path.join(".PIONEER/rekordbox/export.pdb").is_file()
+        {
             self.remove(device);
             return;
         }
@@ -335,4 +351,24 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
         .map_err(|_| io::Error::other("could not start macOS Disk Arbitration"))?;
     println!("Watching for mounted USB rekordbox exports");
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_source_reports_the_root_volume() {
+        assert!(mount_source(Path::new("/")).is_some());
+    }
+
+    #[test]
+    fn a_missing_media_id_fails_the_volume_check() {
+        let volume = Volume {
+            bsd: CString::new("usbdjlink-not-a-disk").unwrap(),
+            id: 1,
+            path: std::path::PathBuf::from("/"),
+        };
+        assert!(volume.check().is_err());
+    }
 }

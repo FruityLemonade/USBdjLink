@@ -102,10 +102,12 @@ state) rather than silently dropping cues it cannot represent.
      length `0x1C`, total length `0x38`, cue number 0, type 1, divisor 1000, time in
      ms, loop end `0xFFFFFFFF`, `+0x14 = 0x00010000`, `+0x18 = 0xFFFFFFFF`;
    - synthesize new loops the way the stock player writes them: type 2, divisor 150,
-     time = start frame * 2, loop end = end frame * 2, `+0x10 = 1`,
+     time = start frame * 2, loop end = end frame * 2 + 1, `+0x10 = 1`,
      `+0x18 = 0xFFFF0001`, `+0x28 = start frame`, `+0x30 = 0xFFFFFFFF`;
-   - point frame-to-ms is rounded to the nearest millisecond
-     (`(frame * 1000 + 37) / 75`).
+   - point frame-to-ms is rounded **up** (`(frame * 1000 + 74) / 75`) so the deck's
+     floored `time * 75 / divisor` reload recovers the exact frame. New points use
+     the rekordbox-export point form (divisor 1000); the 850 trace's stock point
+     records also use divisor 1000, while loops use 150.
 5. Replace the `PCOB` payload, rebuild the file, and update the `PMAI` total length.
    All other sections, including hot cues (`PCOB` type 1), stay byte-for-byte.
 6. Write the file.

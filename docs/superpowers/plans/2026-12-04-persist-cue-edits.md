@@ -183,8 +183,8 @@ Implement `PMAI`/section parsing with `InvalidData` on malformed input:
 - top-level `PMAI` header length 28; inner sections start at that length; inner and outer totals must match the file length.
 - find `PCOB` type 0; if absent, append a new one with `header_len = 0x18`, count 0, `+0x14 = 0xFFFFFFFF`.
 - preserve an existing `PCPT` byte-for-byte when `frames = units * 75 / divisor` matches the cue's start (and loop end); use type 1/type 2 to decide.
-- new point: type 1, divisor 1000, `time = (frame * 1000 + 37) / 75`, loop `0xFFFFFFFF`, `+0x14 = 0x00010000`, `+0x18 = 0xFFFFFFFF`.
-- new loop: type 2, divisor 150, `time = start * 2`, loop `end * 2`, `+0x10 = 1`, `+0x18 = 0xFFFF0001`, `+0x28 = start`, `+0x30 = 0xFFFFFFFF`.
+- new point: type 1, divisor 1000, `time = (frame * 1000 + 74) / 75` (ceiling so the deck floors back to the exact frame), loop `0xFFFFFFFF`, `+0x14 = 0x00010000`, `+0x18 = 0xFFFFFFFF`.
+- new loop: type 2, divisor 150, `time = start * 2`, loop `end * 2 + 1`, `+0x10 = 1`, `+0x18 = 0xFFFF0001`, `+0x28 = start`, `+0x30 = 0xFFFFFFFF`.
 - refuse if the existing type 0 count is greater than 10 or any `PCPT` is not 56 bytes.
 - rebuild the file with the new `PCOB`, update the `PMAI` total at offset 8, and keep every other section byte-for-byte.
 

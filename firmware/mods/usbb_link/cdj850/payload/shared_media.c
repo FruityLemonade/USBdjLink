@@ -334,7 +334,9 @@ static u32 edit_cue(u32 source, u32 mode, u32 (*stock)(u32, u32))
 
     if (!track)
         return stock(source, mode);
-    if (head - tail >= EDIT_QUEUE - 2) {
+    /* A stock save can replace/evict several cues; keep room for two full
+     * lists so publish_edit can queue the whole difference. */
+    if (head - tail > EDIT_QUEUE - 2 * MAX_CUES) {
         c850_ui_flash("LINK BUSY");
         return 0;
     }

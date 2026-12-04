@@ -44,6 +44,9 @@ def recall(deck, cue):
 
 def partition_offset(image):
     data = Path(image).read_bytes()[:512]
+    boot = data[0] in (0xEB, 0xE9) and data[11:13] == b"\x00\x02"
+    if boot or data[510:512] != b"\x55\xaa":
+        return 0
     for index in range(4):
         entry = data[446 + 16 * index:446 + 16 * (index + 1)]
         if entry[4]:
@@ -79,6 +82,7 @@ def find_anlz(all_files, title):
 
 
 def memory_cues(data):
+    assert struct.unpack_from(">I", data, 8)[0] == len(data), "PMAI total does not match"
     offset = struct.unpack_from(">I", data, 4)[0]
     while offset + 12 <= len(data):
         tag = data[offset:offset + 4]
@@ -258,6 +262,8 @@ def check(args):
                       icount=args.icount,
                       extra_env={"CDJ_PANEL_KEYSOCK": f"read-only-deck-{port}"}) as deck:
                 load(deck, DRIVE, TITLE)
+                deck.wait("read-only deck ready",
+                          lambda: deck.rb(tbl.STATE_USB) in (3, 6))
                 initial = cues(deck)
                 deck.press("memory")
                 deck.wait("read-only cue shared locally",

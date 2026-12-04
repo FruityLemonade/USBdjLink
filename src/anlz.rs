@@ -13,7 +13,24 @@ const MAX_CUES: usize = 10;
 const MEMORY_PCOB: u32 = 0;
 
 pub(crate) fn rewrite_memory_cues(data: &[u8], cues: &[[u32; 7]]) -> io::Result<Vec<u8>> {
+    if cues.len() > MAX_CUES {
+        return Err(invalid("more than 10 memory cues requested"));
+    }
     let (header_len, sections) = parse_sections(data)?;
+    let mut memory_sections = 0;
+    for (tag, section) in &sections {
+        if *tag == *b"PCOB" {
+            if section.len() < PCOB_HEADER {
+                return Err(invalid("PCOB is shorter than its header"));
+            }
+            if section_type(section) == Some(MEMORY_PCOB) {
+                memory_sections += 1;
+            }
+        }
+    }
+    if memory_sections > 1 {
+        return Err(invalid("more than one memory PCOB"));
+    }
     let mut records = Vec::with_capacity(cues.len());
     let mut existing = memory_records(&sections)?;
     if existing.len() > MAX_CUES {
@@ -87,13 +104,20 @@ fn memory_records(sections: &[([u8; 4], &[u8])]) -> io::Result<Vec<Vec<u8>>> {
         if *tag == *b"PCOB" && section_type(section) == Some(MEMORY_PCOB) {
             let header = be32(section, 4) as usize;
             let count = be16(section, 18) as usize;
-            if header < PCOB_HEADER || count > MAX_CUES {
+            if header < PCOB_HEADER
+                || count > MAX_CUES
+                || header + count * PCPT_LEN != section.len()
+            {
                 return Err(invalid("bad memory PCOB header"));
             }
             let mut records = Vec::with_capacity(count);
             let mut offset = header;
             for _ in 0..count {
-                if offset + PCPT_LEN > section.len() || &section[offset..offset + 4] != b"PCPT" {
+                if offset + PCPT_LEN > section.len()
+                    || &section[offset..offset + 4] != b"PCPT"
+                    || be32(section, offset + 4) != 0x1c
+                    || be32(section, offset + 8) != PCPT_LEN as u32
+                {
                     return Err(invalid("bad memory PCPT"));
                 }
                 records.push(section[offset..offset + PCPT_LEN].to_vec());
@@ -130,7 +154,7 @@ fn synthesize(cue: &[u32; 7]) -> Vec<u8> {
         put_be32(&mut record, 0x18, 0xffff_ffff);
         record[0x1c] = 1;
         put_be16(&mut record, 0x1e, 1000);
-        put_be32(&mut record, 0x20, ((u64::from(cue[1]) * 1000 + 37) / 75) as u32);
+        put_be32(&mut record, 0x20, ((u64::from(cue[1]) * 1000 + 74) / 75) as u32);
         put_be32(&mut record, 0x24, 0xffff_ffff);
     } else {
         put_be32(&mut record, 0x10, 1);
@@ -138,7 +162,11 @@ fn synthesize(cue: &[u32; 7]) -> Vec<u8> {
         record[0x1c] = 2;
         put_be16(&mut record, 0x1e, 150);
         put_be32(&mut record, 0x20, cue[1].saturating_mul(2));
-        put_be32(&mut record, 0x24, cue[2].saturating_mul(2));
+        put_be32(
+            &mut record,
+            0x24,
+            cue[2].saturating_mul(2).saturating_add(1),
+        );
         put_be32(&mut record, 0x28, cue[1]);
         put_be32(&mut record, 0x30, 0xffff_ffff);
     }
@@ -227,17 +255,31 @@ mod tests {
         section
     }
 
-    fn anlz(memory: &[Vec<u8>], hot: &[Vec<u8>]) -> Vec<u8> {
-        let sections = [pqt(), pcob(1, hot), pcob(0, memory)];
+    fn from_sections(sections: &[Vec<u8>]) -> Vec<u8> {
         let total = 28 + sections.iter().map(Vec::len).sum::<usize>();
         let mut out = vec![0; 28];
         out[..4].copy_from_slice(b"PMAI");
         put_be32(&mut out, 4, 28);
         put_be32(&mut out, 8, total as u32);
         for section in sections {
-            out.extend_from_slice(&section);
+            out.extend_from_slice(section);
         }
         out
+    }
+
+    fn anlz(memory: &[Vec<u8>], hot: &[Vec<u8>]) -> Vec<u8> {
+        from_sections(&[pqt(), pcob(1, hot), pcob(0, memory)])
+    }
+
+    fn memory_section_offset(data: &[u8]) -> usize {
+        let (_, sections) = parse_sections(data).unwrap();
+        let (_, section) = sections
+            .iter()
+            .find(|(tag, section)| {
+                *tag == *b"PCOB" && section_type(section) == Some(MEMORY_PCOB)
+            })
+            .unwrap();
+        section.as_ptr() as usize - data.as_ptr() as usize
     }
 
     fn parse(data: &[u8]) -> Vec<(u32, Vec<Vec<u8>>)> {
@@ -275,7 +317,7 @@ mod tests {
         assert_eq!(loop_cue[0x1c], 2);
         assert_eq!(be16(loop_cue, 0x1e), 150);
         assert_eq!(be32(loop_cue, 0x20), 4500);
-        assert_eq!(be32(loop_cue, 0x24), 4680);
+        assert_eq!(be32(loop_cue, 0x24), 4681);
         assert_eq!(be32(loop_cue, 0x28), 2250);
         assert_eq!(be32(&out, 8) as usize, out.len());
     }
@@ -324,5 +366,41 @@ mod tests {
         let records: Vec<_> = (0..11).map(|i| point(1000 + i * 100)).collect();
         let original = anlz(&records, &[]);
         assert!(rewrite_memory_cues(&original, &[]).is_err());
+        let too_many = vec![[0, 1, 0, 0, 0, 0, 0]; 11];
+        assert!(rewrite_memory_cues(&anlz(&[], &[]), &too_many).is_err());
+    }
+
+    #[test]
+    fn point_times_round_trip_exactly() {
+        for frame in [0, 1, 2, 4, 13, 74, 75, 100, 1687, 10_000] {
+            let record = synthesize(&[0, frame, 0, 0, 0, 0, 0]);
+            let divisor = be16(&record, 0x1e) as u64;
+            let frames = u64::from(be32(&record, 0x20)) * 75 / divisor;
+            assert_eq!(frames as u32, frame, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn a_bad_pcpt_length_is_rejected() {
+        let mut data = anlz(&[point(1000)], &[]);
+        let offset = memory_section_offset(&data) + PCOB_HEADER;
+        put_be32(&mut data, offset + 8, 0x40);
+        assert!(rewrite_memory_cues(&data, &[]).is_err());
+    }
+
+    #[test]
+    fn a_short_pcob_is_rejected() {
+        let mut short = vec![0; 12];
+        short[..4].copy_from_slice(b"PCOB");
+        put_be32(&mut short, 4, 12);
+        put_be32(&mut short, 8, 12);
+        let data = from_sections(&[pqt(), pcob(0, &[point(1000)]), short]);
+        assert!(rewrite_memory_cues(&data, &[]).is_err());
+    }
+
+    #[test]
+    fn two_memory_pcobs_are_rejected() {
+        let data = from_sections(&[pqt(), pcob(0, &[point(1000)]), pcob(0, &[])]);
+        assert!(rewrite_memory_cues(&data, &[]).is_err());
     }
 }

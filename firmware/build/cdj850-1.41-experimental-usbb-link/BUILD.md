@@ -2,7 +2,7 @@
 
 The browser patcher builds this local update from Pioneer v1.13 using **Experimental + USB link** and version label **1.41**. Pair it with a bridge built from the same workspace.
 
-SHA-256 of `C850MAIN.UPD` is `e1ffeab5ac60c6ae8c43e3b6e742ad5571ffb6f6d6782153be97efba03380d52`.
+SHA-256 of `C850MAIN.UPD` is `72788e1d158312edcf74eddc90100bd2dee966ecc3fb491a72dca33eb4e7d369`.
 
 - Memory cues and loops are shared live and, on a writable export, written to the track's `PIONEER/USBANLZ/.../ANLZ0000.DAT` memory-cue section.
 - A save that replaces a cue or resizes a loop is published as a delete plus a save, so the bridge's catalogue and the ANLZ stay exact.

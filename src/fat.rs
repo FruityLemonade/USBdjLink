@@ -127,6 +127,10 @@ impl<D: BlockDevice> Volume<D> {
         if total * SECTOR > dev.len() {
             return Err(invalid("FAT volume is larger than the image"));
         }
+        let entry_size = if fat32_layout { 4 } else { 2 };
+        if fat_size * SECTOR / entry_size < u64::from(cluster_count) + 2 {
+            return Err(invalid("FAT is too small for the volume"));
+        }
         let root_cluster = le32(&boot, 44);
         if fat32_layout && (root_cluster < FIRST_CLUSTER || root_cluster > cluster_count + 1) {
             return Err(invalid("bad FAT32 root cluster"));
@@ -136,7 +140,7 @@ impl<D: BlockDevice> Volume<D> {
             fat32: fat32_layout,
             cluster_size: spc * SECTOR,
             cluster_count,
-            entry_size: if fat32_layout { 4 } else { 2 },
+            entry_size,
             fat_start: reserved * SECTOR,
             fat_size: fat_size as u32,
             num_fats: num_fats as u32,
@@ -152,6 +156,9 @@ impl<D: BlockDevice> Volume<D> {
         let entry = self.find(path)?;
         if entry.dir {
             return Err(invalid("not a file"));
+        }
+        if u64::from(entry.size) > self.dev.len() {
+            return Err(invalid("file size is larger than the volume"));
         }
         let chain = self.chain(entry.first)?;
         let mut data = Vec::with_capacity(entry.size as usize);
@@ -184,10 +191,12 @@ impl<D: BlockDevice> Volume<D> {
             return Err(invalid("refusing an implausibly large ANLZ rewrite"));
         }
         if need == 0 {
+            let freed = old_chain.len() as u32;
             self.set_entry(entry, 0, 0)?;
             for cluster in old_chain {
                 self.set_fat(cluster, 0)?;
             }
+            self.update_fsinfo(0, freed, None)?;
             self.dev.sync()?;
             return Ok(());
         }
@@ -276,7 +285,7 @@ impl<D: BlockDevice> Volume<D> {
             if raw[0] == 0xe5 || raw[11] == 0x0f || raw[11] & 0x08 != 0 || raw[0] == b'.' {
                 continue;
             }
-            if raw[..11] == *name {
+            if raw[..11].eq_ignore_ascii_case(name) {
                 let first = if self.fat32 {
                     u32::from(le16(&raw, 26)) | (u32::from(le16(&raw, 20)) << 16)
                 } else {
@@ -456,7 +465,14 @@ pub(crate) fn relative_path(path: &str) -> io::Result<String> {
     if !is_anlz(path) {
         return Err(invalid("refusing to rewrite a non-ANLZ file"));
     }
-    Ok(normalize(path)?.join("/"))
+    let mut parts = normalize(path)?;
+    if parts
+        .first()
+        .is_some_and(|part| part.eq_ignore_ascii_case(".PIONEER"))
+    {
+        parts[0] = "PIONEER".to_owned();
+    }
+    Ok(parts.join("/"))
 }
 
 fn is_anlz(path: &str) -> bool {
@@ -500,7 +516,7 @@ fn le32(data: &[u8], offset: usize) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
@@ -613,9 +629,27 @@ mod tests {
         le16_set(data, 48, 1);
         data[510] = 0x55;
         data[511] = 0xaa;
+        le32_set(data, 512, 0x4161_5252);
+        le32_set(data, 512 + 484, 0x6141_7272);
+        le32_set(data, 512 + 488, 8000);
+        le32_set(data, 512 + 492, 7);
     }
 
-    fn fat16_image() -> MemDevice {
+    pub(crate) fn sample_anlz_image() -> Vec<u8> {
+        let mut anlz = vec![0; 52];
+        anlz[..4].copy_from_slice(b"PMAI");
+        anlz[4..8].copy_from_slice(&28u32.to_be_bytes());
+        anlz[8..12].copy_from_slice(&52u32.to_be_bytes());
+        anlz[28..32].copy_from_slice(b"PCOB");
+        anlz[32..36].copy_from_slice(&0x18u32.to_be_bytes());
+        anlz[36..40].copy_from_slice(&0x18u32.to_be_bytes());
+        anlz[40..44].copy_from_slice(&0u32.to_be_bytes());
+        anlz[46..48].copy_from_slice(&0u16.to_be_bytes());
+        anlz[48..52].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        image_with_file(&anlz)
+    }
+
+    fn image_with_file(contents: &[u8]) -> Vec<u8> {
         let mut data = vec![0u8; 4 * 1024 * 1024];
         boot16(&mut data, 32);
         let fat = 512;
@@ -629,8 +663,11 @@ mod tests {
         for cluster in 2..=9 {
             fat_set(&mut data, cluster, 0xffff);
         }
-        fat_set(&mut data, 6, 7);
-        fat_set(&mut data, 7, 8);
+        let clusters = contents.len().div_ceil(512).max(1);
+        for index in 0..clusters {
+            let next = if index + 1 == clusters { 0xffff } else { (6 + index + 1) as u16 };
+            fat_set(&mut data, 6 + index, next);
+        }
         entry(&mut data, root, &name("PIONEER"), 0x10, 2, 0);
         entry(&mut data, root + 32, &name("OTHER   TXT"), 0x20, 9, 10);
         let dir = |data: &mut [u8], cluster: usize, parent: u32, child: &str, child_cluster: u32| {
@@ -645,12 +682,16 @@ mod tests {
         let key = data_start + (5 - 2) * 512;
         entry(&mut data, key, &name("."), 0x10, 5, 0);
         entry(&mut data, key + 32, &name(".."), 0x10, 4, 0);
-        entry(&mut data, key + 64, &name("ANLZ0000DAT"), 0x20, 6, 1500);
+        entry(&mut data, key + 64, &name("ANLZ0000DAT"), 0x20, 6, contents.len() as u32);
         let file = data_start + (6 - 2) * 512;
-        data[file..file + 1500].fill(0x5a);
+        data[file..file + contents.len()].copy_from_slice(contents);
         let other = data_start + (9 - 2) * 512;
         data[other..other + 10].copy_from_slice(b"0123456789");
-        MemDevice::new(data)
+        data
+    }
+
+    fn fat16_image() -> MemDevice {
+        MemDevice::new(image_with_file(&vec![0x5a; 1500]))
     }
 
     fn fat32_image() -> MemDevice {
@@ -714,6 +755,10 @@ mod tests {
         volume.write_file(path, &[]).unwrap();
         assert!(volume.read_file(path).unwrap().is_empty());
         assert_eq!(volume.read_file("OTHER.TXT").unwrap(), b"0123456789");
+        let image = volume.dev.snapshot();
+        let entry = ((1 + 2 * 32) * 512 + 512) + (5 - 2) * 512 + 64;
+        assert_eq!(&image[entry + 26..entry + 28], &[0, 0]);
+        assert_eq!(&image[entry + 28..entry + 32], &[0, 0, 0, 0]);
     }
 
     #[test]
@@ -725,6 +770,14 @@ mod tests {
         volume.write_file(path, &larger).unwrap();
         assert_eq!(volume.read_file(path).unwrap(), larger);
         assert_eq!(volume.read_file("OTHER.TXT").unwrap(), b"0123456789");
+        volume.write_file(path, &[0x44; 100]).unwrap();
+        assert_eq!(volume.read_file(path).unwrap(), vec![0x44; 100]);
+        volume.write_file(path, &[]).unwrap();
+        assert!(volume.read_file(path).unwrap().is_empty());
+        assert_eq!(volume.read_file("OTHER.TXT").unwrap(), b"0123456789");
+        let image = volume.dev.snapshot();
+        let free = u32::from_le_bytes(image[512 + 488..512 + 492].try_into().unwrap());
+        assert_eq!(free, 8003);
     }
 
     #[test]
@@ -751,6 +804,10 @@ mod tests {
             relative_path("C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT").unwrap(),
             "PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT"
         );
+        assert_eq!(
+            relative_path("C:/.PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT").unwrap(),
+            "PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT"
+        );
         assert!(relative_path("C:/PIONEER/USBANLZ/P07A/0001E2B4/OTHER.TXT").is_err());
         assert!(relative_path("C:/PIONEER/../ANLZ0000.DAT").is_err());
     }
@@ -763,6 +820,13 @@ mod tests {
         assert!(volume.write_file("PIONEER/../ANLZ0000.DAT", b"x").is_err());
         assert!(volume.write_file("PIONEER/USBANLZ/P07A/0001E2B4/OTHER.TXT", b"x").is_err());
         assert_eq!(volume.dev.snapshot(), before);
+    }
+
+    #[test]
+    fn rejects_a_fat_that_cannot_cover_the_clusters() {
+        let mut data = vec![0u8; 4 * 1024 * 1024];
+        boot16(&mut data, 1);
+        assert!(Volume::new(MemDevice::new(data)).is_err());
     }
 
     #[test]
