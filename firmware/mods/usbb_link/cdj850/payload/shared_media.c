@@ -20,6 +20,7 @@ struct edit {
     u32 serial, operation, track;
     struct cue cue;
     struct cue_list before;
+    u16 path[64];
 };
 struct cue_reply {
     u32 track, revision;
@@ -37,6 +38,10 @@ static union {
     u8 bytes[SHARED_MEDIA_BYTES];
 } wire;
 
+typedef char shared_media_request_fits[
+    (sizeof(wire.request) <= SHARED_MEDIA_BYTES) ? 1 : -1];
+
+#define DB_RECORD_ANLZ_PATH 0x3C8u
 #define irq_save     C850_FN(0x0C0C688A, u32, (void))
 #define irq_restore  C850_FN(0x0C0C6894, void, (u32))
 #define CUE_TRACK    C850_S16(0x0CE6585C)
@@ -55,6 +60,7 @@ static u32 applied_track, applied_revision;
 static u32 played_cursor;
 static volatile u32 played_revision;
 static volatile u32 played_ids[PLAYED_CAPACITY];
+static u16 current_anlz_path[64];
 
 /* Only the player task calls the native save/delete handlers. */
 static struct cue_list before, after;
@@ -71,6 +77,7 @@ void shared_media_reset(int active)
     applied_track = applied_revision = 0;
     played_cursor = 0;
     played_revision = 0;
+    current_anlz_path[0] = 0;
     irq_restore(sr);
     if (active) {
         for (i = 0; i < PLAYED_CAPACITY; i++)
@@ -110,6 +117,7 @@ u32 usbb_shared_played_revision(void)
 static int enqueue(u32 operation, u32 track, const struct cue *cue)
 {
     struct edit *edit;
+    unsigned i;
     u32 sr = irq_save();
 
     if (!enabled || head - tail == EDIT_QUEUE) {
@@ -126,6 +134,8 @@ static int enqueue(u32 operation, u32 track, const struct cue *cue)
         edit->cue = *cue;
         edit->before = before;
     }
+    for (i = 0; i < 64; i++)
+        edit->path[i] = current_anlz_path[i];
     head++;
     irq_restore(sr);
     return 1;
@@ -151,6 +161,9 @@ u8 *shared_media_prepare(u32 *cursor)
     if (head != tail) {
         wire.request.edit = edits[tail % EDIT_QUEUE];
         sent_serial = wire.request.edit.serial;
+    } else {
+        for (i = 0; i < 64; i++)
+            wire.request.edit.path[i] = current_anlz_path[i];
     }
     *cursor = played_cursor;
     irq_restore(sr);
@@ -186,8 +199,11 @@ void shared_media_received(void)
 
 static u32 current_track(void)
 {
+    const volatile u16 *src;
+    unsigned i;
     u32 state, row, track;
 
+    current_anlz_path[0] = 0;
     if (!enabled || C850_SOURCE_INDEX != 2 || !C850_IS_USB_MODE ||
         CUE_TRACK != LOADED_TRACK || C850_MEMCUE_COUNT > MAX_CUES)
         return 0;
@@ -196,7 +212,18 @@ static u32 current_track(void)
         return 0;
     row = c850_db_record_of_track(LOADED_TRACK);
     track = row ? C850_DB_RECORD_ID(row) : 0;
-    return track == 0xFFFFFFFFu ? 0 : track;
+    if (track == 0xFFFFFFFFu)
+        return 0;
+    if (track) {
+        src = (const volatile u16 *)(row + DB_RECORD_ANLZ_PATH);
+        for (i = 0; i < 63; i++) {
+            current_anlz_path[i] = src[i];
+            if (!src[i])
+                break;
+        }
+        current_anlz_path[63] = 0;
+    }
+    return track;
 }
 
 void shared_media_tick(void)
@@ -257,36 +284,57 @@ static void capture_cues(struct cue_list *list)
     }
 }
 
-static void publish_edit(u32 operation, u32 track)
+static int same_cue(const struct cue *a, const struct cue *b)
 {
-    const struct cue_list *old = operation == SAVE_CUE ? &before : &after;
-    const struct cue_list *now = operation == SAVE_CUE ? &after : &before;
-    unsigned i, j;
-
-    for (i = 0; i < now->count; i++) {
-        const struct cue *cue = &now->cue[i];
-
-        for (j = 0; j < old->count; j++)
-            if (old->cue[j].frame == cue->frame &&
-                ((old->cue[j].flags ^ cue->flags) & 1) == 0 &&
-                (!(cue->flags & 1) || old->cue[j].end == cue->end))
-                break;
-        if (j == old->count) {
-            if (enqueue(operation, track, cue))
-                applied_revision = 0;
-            return;
-        }
-    }
+    return a->frame == b->frame &&
+           ((a->flags ^ b->flags) & 1) == 0 &&
+           (!(a->flags & 1) || a->end == b->end);
 }
 
-static u32 edit_cue(u32 source, u32 mode, u32 operation, u32 (*stock)(u32, u32))
+static int found_in(const struct cue_list *list, const struct cue *cue)
+{
+    unsigned i;
+
+    for (i = 0; i < list->count; i++)
+        if (same_cue(&list->cue[i], cue))
+            return 1;
+    return 0;
+}
+
+static void publish_edit(u32 track)
+{
+    unsigned i, count = 0;
+
+    for (i = 0; i < before.count; i++)
+        if (!found_in(&after, &before.cue[i]))
+            count++;
+    for (i = 0; i < after.count; i++)
+        if (!found_in(&before, &after.cue[i]))
+            count++;
+    if (!count)
+        return;
+    if (head - tail + count > EDIT_QUEUE) {
+        c850_ui_flash("LINK BUSY");
+        return;
+    }
+    for (i = 0; i < before.count; i++)
+        if (!found_in(&after, &before.cue[i]) &&
+            enqueue(DELETE_CUE, track, &before.cue[i]))
+            applied_revision = 0;
+    for (i = 0; i < after.count; i++)
+        if (!found_in(&before, &after.cue[i]) &&
+            enqueue(SAVE_CUE, track, &after.cue[i]))
+            applied_revision = 0;
+}
+
+static u32 edit_cue(u32 source, u32 mode, u32 (*stock)(u32, u32))
 {
     u32 track = source == 2 ? current_track() : 0;
     u32 result;
 
     if (!track)
         return stock(source, mode);
-    if (head - tail >= EDIT_QUEUE - 1) {
+    if (head - tail >= EDIT_QUEUE - 2) {
         c850_ui_flash("LINK BUSY");
         return 0;
     }
@@ -296,19 +344,19 @@ static u32 edit_cue(u32 source, u32 mode, u32 operation, u32 (*stock)(u32, u32))
     bridge_saves_cue = 0;
     if (current_track() == track) {
         capture_cues(&after);
-        publish_edit(operation, track);
+        publish_edit(track);
     }
     return result;
 }
 
 u32 usbb_save_cue(u32 source, u32 mode)
 {
-    return edit_cue(source, mode, SAVE_CUE, C850_FN(0x0C0D2BC8, u32, (u32, u32)));
+    return edit_cue(source, mode, C850_FN(0x0C0D2BC8, u32, (u32, u32)));
 }
 
 u32 usbb_delete_cue(u32 source, u32 mode)
 {
-    return edit_cue(source, mode, DELETE_CUE, C850_FN(0x0C0D301C, u32, (u32, u32)));
+    return edit_cue(source, mode, C850_FN(0x0C0D301C, u32, (u32, u32)));
 }
 
 /* Let the stock handlers update their runtime list. The bridge owns

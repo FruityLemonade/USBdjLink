@@ -35,6 +35,7 @@ const HELLO_MAGIC: &[u8; 4] = b"UDJL";
 const PHASE_CAPABILITY: u8 = 1;
 pub(crate) const TEMPO_SYNC_CAPABILITY: u8 = 2;
 pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
+pub(crate) const PERSIST_CAPABILITY: u8 = 8;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
@@ -604,7 +605,7 @@ fn serve_request(
             return reply(relay, ep, request.handle, EIO, &[]);
         };
         let cursor = usize::try_from(first).unwrap_or(usize::MAX);
-        let response = export.metadata.lock().unwrap().exchange(
+        let (response, _) = export.metadata.lock().unwrap().exchange(
             cursor,
             data,
             &mut player.last_metadata_edit,
@@ -881,8 +882,14 @@ fn serve_player(
         relay.start(&ep)?;
         let phase_enabled = caps & PHASE_CAPABILITY != 0;
         println!(
-            "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
-            ep.bulk_in, ep.bulk_out
+            "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}{}",
+            ep.bulk_in,
+            ep.bulk_out,
+            if caps & PERSIST_CAPABILITY != 0 {
+                ", cue persistence"
+            } else {
+                ""
+            }
         );
         let mut next_phase = Instant::now() + phase::INTERVAL;
         let mut refresh_at = Instant::now() + Duration::from_secs(5);

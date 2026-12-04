@@ -7,10 +7,18 @@ const CUE_WORDS: usize = 7;
 const MAX_CUES: usize = 10;
 const PLAYED_PAGE: usize = 16;
 const MAX_PLAYED: usize = 4096;
+const PATH_UNITS: usize = 64;
+const PATH_OFFSET: usize = (1 + 3 + CUE_WORDS + 1 + MAX_CUES * CUE_WORDS) * 4;
 
 const MARK_PLAYED: u32 = 1;
 const SAVE_CUE: u32 = 2;
 const DELETE_CUE: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Applied {
+    pub operation: u32,
+    pub track: u32,
+}
 
 type Cue = [u32; CUE_WORDS]; // flags, start, end, and four stock position words
 
@@ -33,16 +41,19 @@ impl Metadata {
         cursor: usize,
         data: &[u8; BYTES],
         last_edit: &mut u32,
-    ) -> [u8; BYTES] {
+    ) -> ([u8; BYTES], Option<Applied>) {
         let mut request = [0; WORDS];
         for (word, bytes) in request.iter_mut().zip(data.chunks_exact(4)) {
             *word = u32::from_be_bytes(bytes.try_into().unwrap());
         }
         let [query, serial, operation, track] = request[..4].try_into().unwrap();
-        if serial != 0 && serial != *last_edit && track != 0 && track != u32::MAX {
-            self.edit(operation, track, &request);
+        let applied = if serial != 0 && serial != *last_edit && track != 0 && track != u32::MAX {
+            let applied = self.edit(operation, track, &request);
             *last_edit = serial;
-        }
+            applied
+        } else {
+            None
+        };
 
         let mut response = [0u32; WORDS];
         let start = cursor.min(self.played.len());
@@ -64,20 +75,27 @@ impl Metadata {
         for (bytes, word) in result.chunks_exact_mut(4).zip(response) {
             bytes.copy_from_slice(&word.to_be_bytes());
         }
-        result
+        (result, applied)
     }
 
-    fn edit(&mut self, operation: u32, track: u32, request: &[u32; WORDS]) {
+    pub(crate) fn cue_list(&self, track: u32) -> Vec<[u32; 7]> {
+        self.cues
+            .get(&track)
+            .map(|cues| cues.entries.values().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn edit(&mut self, operation: u32, track: u32, request: &[u32; WORDS]) -> Option<Applied> {
         if operation == MARK_PLAYED {
             if self.played.len() < MAX_PLAYED && self.played_ids.insert(track) {
                 self.played.push(track);
             }
-            return;
+            return None;
         }
         let count = request[11] as usize;
         let cue: Cue = request[4..11].try_into().unwrap();
         if !matches!(operation, SAVE_CUE | DELETE_CUE) || count > MAX_CUES || !valid_cue(&cue) {
-            return;
+            return None;
         }
         let cues = self.cues.entry(track).or_insert_with(|| Cues {
             revision: 1,
@@ -98,8 +116,23 @@ impl Metadata {
         };
         if changed {
             cues.revision = cues.revision.wrapping_add(1).max(1);
+            Some(Applied { operation, track })
+        } else {
+            None
         }
     }
+}
+
+pub(crate) fn path(data: &[u8; BYTES]) -> Option<String> {
+    let mut units = Vec::new();
+    for chunk in data[PATH_OFFSET..PATH_OFFSET + PATH_UNITS * 2].chunks_exact(2) {
+        let unit = u16::from_be_bytes([chunk[0], chunk[1]]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
 }
 
 fn valid_cue(cue: &Cue) -> bool {
@@ -141,5 +174,74 @@ mod tests {
             stored.values().copied().collect::<Vec<_>>(),
             vec![original, first, second],
         );
+    }
+
+    fn edit_list(
+        metadata: &mut Metadata,
+        serial: &mut u32,
+        last: &mut u32,
+        before: &[Cue],
+        after: &[Cue],
+    ) {
+        for cue in before {
+            if !after.contains(cue) {
+                send(metadata, serial, last, DELETE_CUE, *cue, before);
+            }
+        }
+        for cue in after {
+            if !before.contains(cue) {
+                send(metadata, serial, last, SAVE_CUE, *cue, before);
+            }
+        }
+    }
+
+    fn send(
+        metadata: &mut Metadata,
+        serial: &mut u32,
+        last: &mut u32,
+        operation: u32,
+        cue: Cue,
+        list: &[Cue],
+    ) {
+        *serial = serial.wrapping_add(1).max(1);
+        let mut words = [0; WORDS];
+        words[..4].copy_from_slice(&[42, *serial, operation, 42]);
+        words[4..11].copy_from_slice(&cue);
+        words[11] = list.len() as u32;
+        for (index, item) in list.iter().enumerate() {
+            words[12 + index * CUE_WORDS..12 + (index + 1) * CUE_WORDS].copy_from_slice(item);
+        }
+        let mut payload = [0; BYTES];
+        for (bytes, word) in payload.chunks_exact_mut(4).zip(words) {
+            bytes.copy_from_slice(&word.to_be_bytes());
+        }
+        metadata.exchange(0, &payload, last);
+    }
+
+    #[test]
+    fn path_is_read_from_the_edit_tail() {
+        let mut data = [0; BYTES];
+        let text: Vec<u16> = "C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT"
+            .encode_utf16()
+            .collect();
+        for (i, unit) in text.iter().enumerate() {
+            data[PATH_OFFSET + i * 2..PATH_OFFSET + i * 2 + 2]
+                .copy_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(
+            path(&data).as_deref(),
+            Some("C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT")
+        );
+    }
+
+    #[test]
+    fn a_save_that_replaces_a_cue_removes_the_old_entry() {
+        let mut metadata = Metadata::default();
+        let original = [0, 100, 0, 0, 0, 0, 0];
+        let replacement = [0, 200, 0, 0, 0, 0, 0];
+        let (mut serial, mut last) = (0, 0);
+        edit_list(&mut metadata, &mut serial, &mut last, &[], &[original]);
+        edit_list(&mut metadata, &mut serial, &mut last, &[original], &[replacement]);
+        assert_eq!(metadata.cue_list(42), vec![replacement]);
     }
 }
