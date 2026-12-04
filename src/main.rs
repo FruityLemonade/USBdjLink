@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 mod link;
+mod metadata;
 mod nbd;
+mod phase;
 mod usb;
 mod usbb;
 #[cfg(target_os = "macos")]
@@ -11,7 +13,7 @@ use std::path::Path;
 
 const USAGE: &str =
     "usage: cdj850-bridge serve EXPORT.img [PORT] | probe [PORT] | read-sector EXPORT.img [PORT]\n\
-     cdj850-bridge link [--port PORT] (EXPORT.img | --drive NAME=PATH)...\n\
+     cdj850-bridge link [--port PORT]... (EXPORT.img | --drive NAME=PATH)...\n\
      cdj850-bridge link-usb [--auto-usb] [EXPORT.img | --drive NAME=PATH]...";
 
 fn port(arg: Option<&String>, default: u16) -> io::Result<u16> {
@@ -23,12 +25,12 @@ fn port(arg: Option<&String>, default: u16) -> io::Result<u16> {
 
 fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
     let mut exports = Vec::new();
-    let mut relay_port = 27020;
+    let mut relay_ports = Vec::new();
     let mut auto_usb = args.is_empty() && !emulator;
     // Keep the original `link FILE PORT` invocation.
     if emulator && args.len() == 2 && !args[0].starts_with('-') {
         if let Ok(legacy_port) = args[1].parse() {
-            relay_port = legacy_port;
+            relay_ports.push(legacy_port);
             args = &args[..1];
         }
     }
@@ -52,7 +54,7 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
                 args = &args[1..];
             }
             "--port" if emulator && !args.is_empty() => {
-                relay_port = port(args.first(), relay_port)?;
+                relay_ports.push(port(args.first(), 27020)?);
                 args = &args[1..];
             }
             "--auto-usb" if !emulator => auto_usb = true,
@@ -61,7 +63,10 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
         }
     }
     if emulator {
-        link::serve(&exports, relay_port)
+        if relay_ports.is_empty() {
+            relay_ports.push(27020);
+        }
+        link::serve(&exports, &relay_ports)
     } else {
         link::serve_usb(&exports, auto_usb)
     }

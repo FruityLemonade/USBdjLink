@@ -100,7 +100,11 @@ export CDJ850_EMU_DIR="$HOME/Documents/cdj-nxs2"
 (
   cd "$CDJ850_EMU_DIR"
   python3 mods/patch_main.py --model cdj850 --flash extract/cdj850/flash_cdj850.bin \
-    /tmp/usbdjlink-link-flash.bin usbb_link usbb_link_irq usbb_link_source usbb_link_keys usbb_link_display
+    /tmp/usbdjlink-link-flash.bin usbb_link usbb_link_irq usbb_link_source usbb_link_keys \
+    usbb_link_display usbb_phase_display usbb_phase_tx \
+    usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_tempo_flash \
+    usbb_save_cue usbb_delete_cue usbb_store_memory_cue \
+    usbb_remove_memory_cue usbb_remove_legacy_cue
   python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
 )
 cargo build --locked
@@ -131,7 +135,54 @@ Run one bridge process for the library, then connect each CDJ-850's rear USB-B p
 cargo run --locked --release -- link-usb /tmp/cdj850-export.img
 ```
 
-Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. Each USB session keeps its own temporary write overlay for each export. Those writes disappear when that session ends. The source image and the copies seen by other decks stay untouched.
+Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. With firmware and a bridge that support shared edits, **MEMORY** and **DELETE** share saved memory cues and loops with other decks on that export. The Browse mod shares the played marker after 60 seconds of playback. Shared edits last until the export is removed or the bridge exits. The source export is read-only. Other block writes go to each deck's temporary overlay and disappear when its USB session ends.
+
+### Compare beat phase on two CDJ-850s
+
+Connect both decks to the same bridge process and play two tracks with rekordbox beat grids. On either deck, press **INFO** and turn the rotary selector to **Page 2**. The bottom dot-matrix row shows your deck's scrolling beat grid and the red strip below it shows the other deck's grid. The wider marker is beat one. The center tick in the bottom row marks the current playback instant. If the other deck pauses or its timing expires, the red strip clears and the local grid stays visible. In the experimental build, **UTILITY → PHASE METER** enables or disables the page.
+
+The emulator uses a separate relay port for each deck. Pass both ports to one bridge, using the corresponding `CDJ_USBF_HOST` in each deck's environment.
+
+```sh
+cargo run --locked -- link --port 27020 --port 27021 /tmp/cdj850-export.img
+```
+
+The two-deck check verifies the dot-matrix and red-strip packets through the emulated panel link, as well as INFO navigation and peer pause, resume, and disconnect.
+
+```sh
+"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_phase.py \
+  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
+```
+
+### Match tempo on two CDJ-850s
+
+Play rekordbox-analyzed tracks on both linked decks. On the deck you want to follow, hold **BEAT SELECT** and tap **TEMPO**. The other deck's tempo fader sets the reference. **INFO → Page 2** shows `TEMPO SYNC` while the follower is tracking the reference. Choose a tempo range on the follower that covers the required pitch.
+
+Repeat **BEAT SELECT + TEMPO** to turn sync off. The deck also exits sync after 1.5 seconds without a valid reference. If the fader is away from the applied pitch, the deck shows `MATCH FADER` and holds that speed until the fader crosses it.
+
+```sh
+"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_tempo.py \
+  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
+```
+
+### Align beats on two CDJ-850s
+
+Hold **BEAT SELECT** and tap **INFO** on the follower to start Beat Sync. You can also use this chord while Tempo Sync is active to switch between the two modes. INFO Page 2 shows `BEAT ALIGN` while the beats converge and `BEAT SYNC` when they settle.
+
+The deck aligns the nearest beats with a gradual speed bend of up to four percentage points within the selected tempo range. Both playheads keep advancing. Leave some room in the follower's tempo range for the bend. Cueing, scratching, reverse, and local loops suspend the correction until normal forward playback resumes.
+
+With **Beat Sync** and **Quantize** on, press **PLAY** on the cued or paused follower to start from its current position on the master's next beat. Press PLAY again before the start to cancel. A cue or track change also cancels the queued start. If you press PLAY without a usable master clock, playback starts normally.
+
+When the master pauses or finishes its track, a playing Beat Sync follower automatically takes over at its current speed. **INFO → Page 2** shows `SYNC MASTER`. If the fader is away from the held speed, move it across that setting to take local control. The new master keeps its role if the former master resumes.
+
+The two-deck checks use QEMU's real-time clock mode. The alignment check starts with an intentional offset, checks both playheads for jumps and requires a sustained lock within one eighth of a beat. The transport check measures an off-beat Play press against the master's grid and checks uninterrupted handoff on pause and at natural track end. Pass `--work-dir` to retain the logs and panel captures.
+
+```sh
+"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_beat.py \
+  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
+"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_sync_transport.py \
+  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
+```
 
 ### Serve flash drives directly on macOS
 

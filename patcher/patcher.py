@@ -28,7 +28,6 @@ SWITCHABLE = (
     "quant_loops",
     "bpm_decimals",
     "bpm_lock",
-    "phase_meter",
     "info_order",
     "browse",
 )
@@ -59,7 +58,7 @@ SWITCHABLE_LABELS = [
     "Quantized loops (UTILITY: QUANTIZE, QUANTIZE SIZE + BEAT SELECT + LOOP IN)",
     "BPM decimals in INFO (UTILITY: BPM DECIMALS)",
     "BPM lock, ±100% (UTILITY: BPM LOCK)",
-    "Phase meter on INFO page 2 (UTILITY: PHASE METER)",
+    "USBdjLink phase meter on INFO Page 2 (UTILITY: PHASE METER)",
     "INFO screen order (UTILITY: INFO ORDER)",
     "Browse played markers & BPM/key sort (UTILITY: BROWSE MODS)",
 ]
@@ -67,7 +66,7 @@ HIRES_LABELS = [
     "96/88.2 kHz WAV/AIFF playback (experimental, emulator-tested only)",
 ]
 LINK_LABELS = [
-    "USBdjLink: play a computer's rekordbox export over the rear USB-B port (USB + PC, emulator-tested only)",
+    "USBdjLink: rear USB-B exports, Tempo Sync (BEAT SELECT + TEMPO) and Beat Sync (BEAT SELECT + INFO)",
 ]
 KNOWN_ISSUES_LABELS = [
     "Hot cues on BEAT 1/2/4 (UTILITY: HOT CUES + BEAT SELECT + RELOOP)",

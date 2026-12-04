@@ -76,9 +76,10 @@ MODS = {
     'waveform_center_marker': PoolRedirect(
         what='Waveform: mark playhead, beat grid, and active loop on the red strip',
         target='main', fw_versions=('1.13',),
-        anchor=Anchor(sig=[0x430B, 0x2610, 0xD33A, 0x434B,
-                           0xD435, 0x6042, 0xE700], index=2, literal=True),
-        old=0x0C0664A8, routine='payload:waveform_center_marker',
+        anchor=Anchor(sig=[0xD23A, 0x6122, 0xD43A, 0xD63A, 0x2410,
+                           0xD33A, 0x430B, 0x2610, 0xD33A, 0x434B],
+                      index=8, literal=True),
+        old=0x0C0664A8, routine='payload:c850_ui_tx_saved_cues',
     ),
     'waveform_tx_waveform': PoolRedirect(
         what='Waveform: transmit 0..15 columns without truncating at zero bytes when zoomed',

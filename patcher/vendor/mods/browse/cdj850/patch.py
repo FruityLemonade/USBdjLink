@@ -65,6 +65,13 @@ MODS = {
                       index=2, literal=True),
         old=0x0C0EB388, routine='payload:c850_ui_tick',
     ),
+    'browse_sort_refresh': PoolRedirect(
+        what='Rebuild the current USB track list when the sort order changes',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0x5568, 0xD143, 0x410B, 0x5467, 0xA017],
+                      index=1, literal=True),
+        old=0x0C03C938, routine='payload:browse_sort_refresh',
+    ),
     'browse_sort_display': Mod(
         what='Show the selected track sort order',
         target='main', fw_versions=('1.13',), args=[], literal=False,

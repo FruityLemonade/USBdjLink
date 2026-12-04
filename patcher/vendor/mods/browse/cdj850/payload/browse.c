@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "c850_ui.h"
 
-#define PLAYED_MS 20001u
+#define PLAYED_MS 60000u
 #define HISTORY_SIZE 1024u
 #define TITLE_WORDS 128
 #define DB_ID_COL 0u
@@ -21,11 +21,18 @@ static volatile u8 export_mounted;
 static volatile u32 history_generation;
 static u32 previous_id;
 static u32 previous_tick;
+static volatile u32 displayed_shared_revision;
+static u32 pending_played;
+
+extern int usbb_shared_mark_played(u32 id) __attribute__((weak));
+extern int usbb_shared_was_played(u32 id) __attribute__((weak));
+extern u32 usbb_shared_played_revision(void) __attribute__((weak));
 
 void browse_mount_export(u32 drive)
 {
     C850_FN(C850_DB_LOAD_SORT_MENU, void, (u32))(drive);
     if (drive == C850_DB_USB_DRIVE) {
+        displayed_shared_revision = 0;
         mount_generation++;
         export_mounted = 1;
     }
@@ -102,12 +109,15 @@ void browse_playback_tick(u32 *regs, u32 *sp)
             played[i].elapsed = 0;
         }
         previous_id = 0;
+        pending_played = 0;
         history_generation = generation;
     }
     if (!export_mounted || C850_SOURCE_INDEX != 2 || !C850_IS_USB_MODE) {
         previous_id = 0;
         return;
     }
+    if (pending_played && usbb_shared_mark_played(pending_played))
+        pending_played = 0;
     state = C850_PLAYER_STATE;
     if ((state != C850_STATE_PLAYING && state != C850_STATE_LOOPING) ||
         !C850_DSP_TARGET_SPEED) {
@@ -124,6 +134,9 @@ void browse_playback_tick(u32 *regs, u32 *sp)
             elapsed += slot->elapsed;
             slot->elapsed = elapsed < PLAYED_MS ? elapsed : PLAYED_MS;
             slot->id = id;
+            if (slot->elapsed == PLAYED_MS && usbb_shared_mark_played &&
+                !usbb_shared_mark_played(id))
+                pending_played = id;
         }
         if (slot && slot->elapsed >= PLAYED_MS)
             mark_loaded_row(record);
@@ -152,7 +165,8 @@ void browse_mark_title(u32 *regs, u32 *sp)
     if (!id || id == 0xFFFFFFFFu || !title[0])
         return;
     slot = history_slot(id);
-    if (!slot || slot->id != id || slot->elapsed < PLAYED_MS)
+    if ((!slot || slot->id != id || slot->elapsed < PLAYED_MS) &&
+        !(usbb_shared_was_played && usbb_shared_was_played(id)))
         return;
 
     marked_title[0] = '*';
@@ -165,16 +179,14 @@ void browse_mark_title(u32 *regs, u32 *sp)
 }
 
 enum sort_mode { SORT_DEFAULT, SORT_BPM, SORT_KEY };
+enum { BROWSE_REFRESH_SORT = 12 };
 
 static volatile u8 selected_sort;
 static u8 request_sort;  /* database task, the order of the request being served */
 static u8 menu_held;
 static u32 menu_pressed;
 
-/* The highlighted dot-matrix row is a category of the top menu (ARTIST,
- * ALBUM, TRACK, PLAYLIST, ...). Inside a list MENU has stock uses (a playlist
- * row opens DELETE / CANCEL / OK), so the order is chosen up here. */
-static int top_menu_highlighted(void)
+static u8 highlighted_item(void)
 {
     unsigned r;
 
@@ -182,7 +194,7 @@ static int top_menu_highlighted(void)
         const volatile u8 *row = (const volatile u8 *)C850_MATRIX_ROW(r);
 
         if (row[0] & C850_MATRIX_ROW_CURSOR)
-            return row[1] == C850_ITEM_MENU_CATEGORY;
+            return row[1];
     }
     return 0;
 }
@@ -191,10 +203,14 @@ static void browse_sort_menu(void)
 {
     u32 held = C850_K2 & C850_K2_MENU;
     u32 now = C850_TICK_MS;
+    u32 display = C850_DISPLAY_MODE;
+    u8 item = highlighted_item();
+    int track = item == C850_DB_ITEM_TRACK || item == 0x5A || item == 0x5D;
 
     if (c850_ui_flag(C850_UI_FLAG_BROWSE_OFF) ||
         !export_mounted || C850_SOURCE_INDEX != 2 || C850_NAV_VIEW != C850_NAV_BROWSE ||
-        C850_BROWSE_MENU_LEVEL >= 2 || C850_UI_LOCK || !top_menu_highlighted()) {
+        (display != 1 && display != 4) || C850_BROWSE_MENU_LEVEL >= 2 || C850_UI_LOCK ||
+        (!track && item != C850_ITEM_MENU_CATEGORY)) {
         menu_held = 0;
         return;
     }
@@ -207,6 +223,8 @@ static void browse_sort_menu(void)
         menu_held = 0;
         if (now - menu_pressed < 1000u) {
             selected_sort = selected_sort == SORT_KEY ? SORT_DEFAULT : selected_sort + 1;
+            if (track)
+                C850_FN(0x0C039C4C, int, (u32, u32))(BROWSE_REFRESH_SORT, 0);
             if (selected_sort == SORT_BPM)
                 c850_ui_flash("SORT BPM");
             else if (selected_sort == SORT_KEY)
@@ -214,9 +232,28 @@ static void browse_sort_menu(void)
             else
                 c850_ui_flash("SORT DEFAULT");
         }
+    } else if (track && usbb_shared_played_revision) {
+        u32 revision = usbb_shared_played_revision();
+
+        if (revision && revision != displayed_shared_revision &&
+            C850_FN(0x0C039C4C, int, (u32, u32))(BROWSE_REFRESH_SORT, 0) == 0)
+            displayed_shared_revision = revision;
     }
 }
 C850_UI_TICK_HOOK(browse_sort_menu);
+
+int browse_sort_refresh(u32 operation, u32 argument)
+{
+    static const u16 request[20] = {1, 3, 4};
+
+    if (operation != BROWSE_REFRESH_SORT)
+        return C850_FN(0x0C03C938, int, (u32, u32))(operation, argument);
+    if (!export_mounted || C850_SOURCE_INDEX != 2 || C850_NAV_VIEW != C850_NAV_BROWSE)
+        return 9;
+    /* Submit the same request as opening a list, without a row selection.
+     * The browser rebuilds the current level and retains the position. */
+    return C850_FN(0x0C036070, int, (u32, const u16 *))(0x709u, request) ? 0 : 9;
+}
 
 static int usb_request(u32 selection)
 {

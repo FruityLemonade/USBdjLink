@@ -4,9 +4,14 @@
 The deck switches its USB controller to the B port and displays the computer's
 drives. The selected export mounts as C for the stock USB browser.
 """
-from sigpatch import Anchor, PoolRedirect
+from sigpatch import Anchor, Mod, PoolRedirect
 
 PAYLOAD_COMMON = ('c850_ui',)
+
+BPM_SITE = dict(
+    sig=[0xD62E, 0x6260, 0x2228, 0x8902, 0xD62A, 0x6061, 0x8154],
+    start=0, end=7, args=[], literal=False, hook=True,
+)
 
 MODS = {
     'usbb_link': PoolRedirect(
@@ -64,5 +69,87 @@ MODS = {
                       index=3, literal=True),
         old=0x0C066046,
         routine='payload:usbb_link_display',
+    ),
+    'usbb_phase_display': Mod(
+        what='USBdjLink: use the bottom matrix row for the local beat grid on INFO Page 2',
+        target='main', fw_versions=('1.13',),
+        after=('bpm999', 'bpm_decimals', 'bpm_lock_display', 'info_order', 'waveform',
+               'bpm_lock_flash', 'hot_cues_flash', 'quant_loops_flash', 'usbb_tempo_flash'),
+        routine='payload:usbb_phase_display',
+        **BPM_SITE,
+    ),
+    'usbb_phase_tx': PoolRedirect(
+        what='USBdjLink: draw the local and peer grids on the overview and red strip',
+        target='main', fw_versions=('1.13',),
+        # The saved-cue serializer is the last before the frame count is
+        # published. Share its service-gated redirect with Waveform.
+        anchor=Anchor(sig=[0xD23A, 0x6122, 0xD43A, 0xD63A, 0x2410,
+                           0xD33A, 0x430B, 0x2610, 0xD33A, 0x434B],
+                      index=8, literal=True),
+        old=0x0C0664A8, routine='payload:c850_ui_tx_saved_cues',
+    ),
+    'usbb_tempo_keys': PoolRedirect(
+        what='USBdjLink: register BEAT SELECT + TEMPO with the shared key filter',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0xD44E, 0x2AD1, 0xDE4E, 0x4E0B, 0x2401, 0xD94E],
+                      index=2, literal=True),
+        old=0x0C0DD492, routine='payload:c850_ui_keys',
+    ),
+    'usbb_tempo_pitch': PoolRedirect(
+        what='USBdjLink: supply the linked pitch to the stock playback speed calculation',
+        target='main', fw_versions=('1.13',),
+        # player_keys_latch_prev calls command 9 through pool 0x0C0E4CF4.
+        anchor=Anchor(sig=[0xE600, 0xE409, 0xD27F, 0x420B, 0x6563, 0xD47F, 0x2401],
+                      index=2, literal=True),
+        old=0x0C0D1F14, routine='payload:usbb_tempo_pitch',
+    ),
+    'usbb_tempo_display': Mod(
+        what='USBdjLink: show the applied sync BPM and pitch in the numeric display',
+        target='main', fw_versions=('1.13',),
+        after=('bpm999', 'bpm_lock_display'),
+        routine='payload:usbb_tempo_display',
+        **BPM_SITE,
+    ),
+    'usbb_tempo_flash': Mod(
+        what='USBdjLink: show Tempo Sync and fader pickup messages',
+        target='main', fw_versions=('1.13',),
+        after=('usbb_tempo_display', 'bpm_decimals'),
+        routine='payload:c850_ui_flash_hook',
+        **BPM_SITE,
+    ),
+    'usbb_save_cue': PoolRedirect(
+        what='USBdjLink: publish saved memory cues and loops to the selected export',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0x6060, 0x8801, 0x891A, 0xD358, 0x430B, 0xE502, 0xA01C],
+                      index=3, literal=True),
+        old=0x0C0D2BC8, routine='payload:usbb_save_cue',
+    ),
+    'usbb_delete_cue': PoolRedirect(
+        what='USBdjLink: publish deleted memory cues and loops',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0x2510, 0x8801, 0x8904, 0xD339, 0x430B, 0xE502, 0xA00B],
+                      index=3, literal=True),
+        old=0x0C0D301C, routine='payload:usbb_delete_cue',
+    ),
+    'usbb_store_memory_cue': PoolRedirect(
+        what='USBdjLink: route shared memory cue saves around ANLZ storage',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0x6412, 0x7504, 0xD243, 0x420B, 0xE700, 0x2008],
+                      index=2, literal=True),
+        old=0x0C0C1442, routine='payload:usbb_store_memory_cue',
+    ),
+    'usbb_remove_memory_cue': PoolRedirect(
+        what='USBdjLink: route shared memory cue deletions around ANLZ storage',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0xD17C, 0x6543, 0x36F1, 0x6011, 0xD27B, 0x420B, 0x6412, 0x2008],
+                      index=4, literal=True),
+        old=0x0C0C1D46, routine='payload:usbb_remove_memory_cue',
+    ),
+    'usbb_remove_legacy_cue': PoolRedirect(
+        what='USBdjLink: route shared legacy memory cue deletions around storage',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0xD15B, 0x66C2, 0x55C3, 0xD25B, 0x420B, 0x6412, 0x1C01],
+                      index=3, literal=True),
+        old=0x0C0BD260, routine='payload:usbb_remove_legacy_cue',
     ),
 }

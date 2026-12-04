@@ -36,11 +36,12 @@ def free_udp_port():
 
 
 class Deck(tr.Deck):
-    def __init__(self, args, image, port, script):
+    def __init__(self, args, image, port, script, extra_env=None):
         self.limit = args.limit
         self.symbols = tbl.payload_symbols(args.map)
-        super().__init__(image, script=script, flash=args.flash,
-                         extra_env={"CDJ_USBF_HOST": str(port)})
+        env = {"CDJ_USBF_HOST": str(port), **(extra_env or {})}
+        super().__init__(image, script=script, flash=args.flash, extra_env=env)
+        self.keysock = env.get("CDJ_PANEL_KEYSOCK", self.keysock)
 
     def link(self, name):
         return self.rw(self.symbols[f"usbb_link_{name}"])
@@ -57,6 +58,11 @@ class Deck(tr.Deck):
         index, line = self.wait_line("display mode", *text, timeout=self.limit, start=start)
         return index + 1, line
 
+    def wait_for_library(self):
+        # The database replaces the first root screen as it finishes loading.
+        started = self.rw(TICK_MS)
+        self.wait("library ready", lambda: self.rw(TICK_MS) - started >= 1400)
+
     def turn(self, steps):
         cdj_panelsock.send(self.keysock, f"3:{steps}:0:rot")
 
@@ -72,13 +78,23 @@ class Deck(tr.Deck):
 
 
 @contextmanager
-def boot(args, image, port, script="", *, usb_a=False):
+def boot(args, image, port, script="", *, usb_a=False, extra_env=None, icount=None):
     popen = tr.subprocess.Popen
-    wrapper = nullcontext() if usb_a else patch.object(
-        tr.subprocess, "Popen", lambda command, **kw: popen(tbl.drop_stick(command), **kw)
-    )
+    def launch(command, **kw):
+        if not usb_a:
+            command = tbl.drop_stick(command)
+        if icount is not None:
+            i = command.index("-icount")
+            if icount is False:
+                del command[i:i + 2]
+            else:
+                command[i + 1] = icount
+        return popen(command, **kw)
+
+    wrapper = nullcontext() if usb_a and icount is None else patch.object(
+        tr.subprocess, "Popen", launch)
     with wrapper:
-        deck = Deck(args, image, port, script)
+        deck = Deck(args, image, port, script, extra_env)
     try:
         with deck:
             yield deck
@@ -122,6 +138,7 @@ def play_export(deck, source, title, start, play_secs):
     deck.press("enter")
     start, _ = deck.display("tag=25/02/03", "[.ARTIST.]", "[.TRACK.]", start=start)
     assert deck.link("drive") == source and deck.link("status") == MOUNTED
+    deck.wait_for_library()
     deck.turn(2)
     start, _ = deck.display("tag=01/02/27", "[.TRACK.]", start=start)
 

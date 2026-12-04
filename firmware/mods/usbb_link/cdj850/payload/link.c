@@ -33,13 +33,16 @@
  * Addresses: USBdjLink docs/cdj850-block-layer.md (MAIN 1.13).
  */
 #include "c850_ui.h"
+#include "phase_meter.h"
+#include "shared_media.h"
+#include "tempo_sync.h"
 
 enum {
     SECTOR = 512, LETTER = 'C', MODE_HOST = 1, MODE_FUNCTION = 2,
     TIMEOUT_MS = 5000, CHORD_MS = 250, RELEASE_MS = 60,
     MAX_DRIVES = 8, NAME_UNITS = 32, MATRIX_ROWS = 3,
     DRIVE_BYTES = 4 + NAME_UNITS * 2, LIST_BYTES = 4 + MAX_DRIVES * DRIVE_BYTES,
-    COMPUTER_DRIVE = 1, LIVE_LIST = 1,
+    COMPUTER_DRIVE = 1, LIVE_LIST = 1, SHARE_METADATA = 2,
 };
 
 enum { MOUNTED, OFF, SWITCHING, LIST, MOUNTING, DETACHING, EXITING, SWITCH_VIA_HOST };
@@ -129,6 +132,8 @@ enum {
     STOCK_CONFIG_LEN = 198, CONFIG_LEN = 198 + 9 + 7 + 7,
     REQ_HELLO = 0x5BC0, REQ_STATE = 0x5DC0, STATE_BYTES = 64, REQ_GET_DESCRIPTOR = 0x0680, REQ_GET_INTERFACE = 0x0A81,
     REQ_SET_INTERFACE = 0x0B01, REQ_CLEAR_EP_FEATURE = 0x0102,
+    REQ_PHASE = 0x5EC0, PHASE_BYTES = 16, TEMPO_BYTES = 20, BEAT_CONTROL_BYTES = 24,
+    PHASE_CAPABILITY = 1, TEMPO_CAPABILITY = 2, BEAT_CONTROL_CAPABILITY = 4,
     HELLO_BYTES = 64, EP0_PACKET = 64,
     VALID = 0x0008, CTSQ_MASK = 7, DVSQ_MASK = 0x70, CONFIGURED = 0x30, VBUS_PRESENT = 0x80,
     BRDY = 0x0100, BEMP = 0x0400, CTRT = 0x0800,
@@ -148,7 +153,7 @@ enum {
 };
 
 enum { REQUEST_MAGIC = 0x25609513, REPLY_MAGIC = 0x67446698, HELLO_MAGIC = 0x55444A4C };
-enum { NBD_READ = 0, NBD_WRITE = 1, GET_DRIVES = 2 };
+enum { NBD_READ = 0, NBD_WRITE = 1, GET_DRIVES = 2, EXCHANGE_METADATA = 3 };
 enum { IDLE, PENDING, POSTED, DONE };
 
 #define V32(vol, off)   (*(volatile u32 *)((vol) + (off)))
@@ -180,6 +185,9 @@ static u32 next_handle;
 static volatile unsigned host_ready;
 static volatile unsigned lost_host;
 static u32 host_session;
+static volatile u32 phase_local, phase_local_at, phase_local_bpm;
+static volatile u32 phase_local_track, phase_local_flags;
+static volatile u32 phase_peer, phase_peer_at, tempo_reference;
 static volatile unsigned want_exit;
 static volatile unsigned cursor;
 static unsigned enter_held;
@@ -190,6 +198,8 @@ static unsigned held_keys;
 static u32 key_seen_ms[2];
 static u32 list_retry;
 static volatile unsigned live_list;
+static unsigned share_metadata;
+static u32 metadata_retry;
 static volatile unsigned reopen_browse;
 static volatile u32 mount_error_until;
 struct drive_row {
@@ -367,7 +377,7 @@ static u8 hello_pkt[HELLO_BYTES] __attribute__((aligned(4)));
 static u8 config[CONFIG_LEN] __attribute__((aligned(4)));
 static u8 one_byte;
 static const u8 *tx_src;
-static unsigned tx_pos, tx_len, tx_active;
+static unsigned tx_pos, tx_len, tx_active, tx_idle_ctrt;
 static u16 saved_bemp, saved_inten;
 
 static void put32(u8 *p, u32 v)
@@ -492,7 +502,7 @@ static void post(void)
     put32(p + 24, req.bytes);
     rx_words = rx_left = rx_bytes = 0;
     in_src = req.buf;
-    in_left = req.type == NBD_WRITE ? req.bytes : 0;
+    in_left = req.type == NBD_WRITE || req.type == EXCHANGE_METADATA ? req.bytes : 0;
     header_due = 1;
     req.state = POSTED;
     usbb_link_posts++;
@@ -610,9 +620,12 @@ static void serve_hello(u32 session)
     p[4] = 2;
     p[5] = IN_EP;
     p[6] = OUT_EP;
+    p[7] = PHASE_CAPABILITY | TEMPO_CAPABILITY | BEAT_CONTROL_CAPABILITY;
     usbb_link_hellos++;
     if (host_ready && host_session != session) {
         lost_host = 1;
+        phase_peer = 0;
+        tempo_reference = 0;
         if (req.state == POSTED || req.state == PENDING)
             finish(-1);
     }
@@ -655,6 +668,7 @@ static const u8 *link_config(void)
 
 static void ack(void)
 {
+    tx_idle_ctrt = 1;
     DCPCTR = PID_BUF | CCPL;
 }
 
@@ -662,6 +676,73 @@ static void ack(void)
 /* EP0 IN 0xC0/0x5D: the link's state for the computer's log, read when a
  * transfer stalls. Big-endian words; changes nothing. */
 static u8 state_pkt[STATE_BYTES] __attribute__((aligned(4)));
+static u8 phase_pkt[BEAT_CONTROL_BYTES] __attribute__((aligned(4)));
+
+static void serve_phase(u32 value, u32 index, unsigned length)
+{
+    u32 now = C850_TICK_MS;
+    int mounted = usbb_link_status == MOUNTED && !lost_host;
+    u32 period = index;
+
+    tempo_reference = 0;
+    if (length >= TEMPO_BYTES) {
+        u32 bpm = index & TEMPO_REF_BPM_MASK;
+        u32 flags = usbb_tempo_requested();
+
+        period = bpm ? (1500000u + bpm / 2u) / bpm : 0;
+        if (mounted)
+            tempo_reference = TEMPO_REF_SUPPORTED | index;
+        if (length == BEAT_CONTROL_BYTES) {
+            if (mounted) {
+                tempo_reference |= TEMPO_REF_BEAT_CONTROL;
+                if (value & 0x1000u)
+                    tempo_reference |= TEMPO_REF_REVISION;
+            }
+            flags = phase_local_flags;
+            put32(phase_pkt + 20, mounted ? phase_local_track : 0);
+        }
+        put32(phase_pkt + 16, mounted ? flags << 16 | phase_local_bpm : 0);
+    }
+    phase_peer = mounted && period >= 100u && period <= 3000u ?
+                 (value & PHASE_MASK) << 16 | period : 0;
+    phase_peer_at = now;
+    put32(phase_pkt, 0x55444A50u); /* UDJP */
+    put32(phase_pkt + 4, value << 16 | index);
+    put32(phase_pkt + 8, mounted ? phase_local : 0);
+    put32(phase_pkt + 12, now - phase_local_at);
+    ep0_in(phase_pkt, length);
+}
+
+u32 usbb_tempo_reference(u32 *peer_phase)
+{
+    u32 sr = irq_save();
+    u32 clock = phase_peer;
+    u32 reference = tempo_reference;
+    u32 age = C850_TICK_MS - phase_peer_at;
+    int mounted = usbb_link_status == MOUNTED && host_ready && !lost_host;
+    irq_restore(sr);
+    *peer_phase = 0;
+    if (!mounted)
+        return 0;
+    if (age > PHASE_MAX_AGE_MS)
+        /* A missed poll invalidates timing. The role lasts until the next
+         * control report or detach. Legacy replies used a single lease. */
+        return reference & TEMPO_REF_BEAT_CONTROL ? reference & ~TEMPO_REF_BPM_MASK : 0;
+    if (clock) {
+        u32 period = clock & 0xFFFFu;
+        u32 phase = ((clock >> 16) + age * PHASE_BEAT / period) & PHASE_MASK;
+        *peer_phase = phase << 16 | period;
+    }
+    return reference;
+}
+
+u32 usbb_phase_peer(void)
+{
+    u32 clock;
+
+    usbb_tempo_reference(&clock);
+    return clock;
+}
 
 static void serve_state(unsigned length)
 {
@@ -733,6 +814,15 @@ static int link_setup(int configured)
         serve_state(length);
         return 1;
     }
+    if (request == REQ_PHASE && link_active()) {
+        INTSTS0 = (u16)~(CTRT | VALID);
+        if (configured && host_ready &&
+            (length == PHASE_BYTES || length == TEMPO_BYTES || length == BEAT_CONTROL_BYTES))
+            serve_phase(value, index, length);
+        else
+            DCPCTR = PID_STALL;
+        return 1;
+    }
     if (request != REQ_HELLO)
         return 0;
     INTSTS0 = (u16)~(CTRT | VALID);
@@ -760,8 +850,11 @@ void usbb_link_irq(void)
         header_due = in_left = 0;
         rx_words = rx_left = rx_bytes = 0;
         /* A bus reset ends any EP0 transfer of ours. */
-        if (tx_active && dvsq < DVSQ_ADDRESS)
-            ep0_release();
+        if (dvsq < DVSQ_ADDRESS) {
+            tx_idle_ctrt = 0;
+            if (tx_active)
+                ep0_release();
+        }
     } else {
         if (!pipe_ready)
             link_pipe_setup();
@@ -771,7 +864,10 @@ void usbb_link_irq(void)
         post();
     }
 
+    status = INTSTS0;
+    stage = status & CTSQ_MASK;
     if (status & VALID) {
+        tx_idle_ctrt = 0;
         if (tx_active)
             ep0_release();
         if (link_setup(configured))
@@ -785,9 +881,18 @@ void usbb_link_irq(void)
     }
     if (tx_active && (status & CTRT) && stage == READ_STATUS) {
         INTSTS0 = (u16)~CTRT;
-        DCPCTR = tx_pos == tx_len ? PID_BUF | CCPL : PID_STALL;
+        if (tx_pos == tx_len) {
+            tx_idle_ctrt = 1;
+            DCPCTR = PID_BUF | CCPL;
+        } else {
+            DCPCTR = PID_STALL;
+        }
         ep0_release();
         return;
+    }
+    if (tx_idle_ctrt && (status & CTRT) && stage == 0) {
+        INTSTS0 = (u16)~CTRT;
+        tx_idle_ctrt = 0;
     }
     if (pipe_ready) {
         /* Hide the link's pipes from the stock handler. It walks BRDYSTS &
@@ -798,9 +903,10 @@ void usbb_link_irq(void)
         u16 own = BRDYENB & LINK_PIPE_BITS;
 
         BRDYENB &= ~LINK_PIPE_BITS;
-        usb_function_irq();
+        if (INTSTS0 & INTENB0 & 0xFF00u)
+            usb_function_irq();
         BRDYENB |= own;
-    } else {
+    } else if (INTSTS0 & INTENB0 & 0xFF00u) {
         usb_function_irq();
     }
 }
@@ -913,6 +1019,7 @@ int usbb_link_driver(u8 *vol, int cmd, u32 sector, u8 *buf, u32 count)
  * directly since it has no MSC LUN. Keep its drive ID until files are closed. */
 static void release_volume(int mounted)
 {
+    shared_media_reset(0);
     SLOT_STATE[0] = 0;
     if (find_drive(LETTER)) {
         close_drive_files(LETTER);
@@ -981,7 +1088,21 @@ static int fetch_drives(void)
         if (wire_list[4 + i * DRIVE_BYTES] != COMPUTER_DRIVE || !list_source(i))
             return -1;
     live_list = wire_list[1] & LIVE_LIST;
+    share_metadata = wire_list[1] & SHARE_METADATA;
     return count;
+}
+
+static void poll_shared_media(void)
+{
+    u32 cursor;
+    u8 *packet;
+
+    if (req.state != IDLE || (s32)(C850_TICK_MS - metadata_retry) < 0)
+        return;
+    metadata_retry = C850_TICK_MS + 500;
+    packet = shared_media_prepare(&cursor);
+    if (packet && !xfer(EXCHANGE_METADATA, usbb_link_drive, cursor, packet, SHARED_MEDIA_BYTES))
+        shared_media_received();
 }
 
 static void show_drives(unsigned count)
@@ -1054,6 +1175,8 @@ void *usbb_link_poll(int idx)
         if (!C850_USB_MOUNTED && host_ready && !want_exit && !lost_host) {
             usbb_link_mount_error = mount();
             if (!usbb_link_mount_error) {
+                shared_media_reset(share_metadata);
+                metadata_retry = C850_TICK_MS;
                 usbb_link_status = MOUNTED;
                 break;
             }
@@ -1087,6 +1210,8 @@ void *usbb_link_poll(int idx)
                 list_retry = C850_TICK_MS;
             }
             usbb_link_status = LIST;
+        } else if (share_metadata) {
+            poll_shared_media();
         }
         break;
     case EXITING:
@@ -1126,6 +1251,7 @@ static void start_link(void)
 {
     list_retry = C850_TICK_MS;
     live_list = 0;
+    share_metadata = 0;
     reopen_browse = 0;
     usbb_link_mount_error = 0;
     if (USB_MODE == MODE_HOST) {
@@ -1244,9 +1370,24 @@ static void link_ui_tick(void)
 
     enter_held = enter;
     source_keys();
-    if (usbb_link_status == OFF)
-        return;
     if (usbb_link_status == MOUNTED) {
+        shared_media_tick();
+        u32 now = C850_TICK_MS;
+        if (now - phase_local_at >= 10u) {
+            u32 bpm, clock, peer;
+            u32 reference = usbb_tempo_reference(&peer);
+
+            usbb_tempo_tick(1, reference, peer);
+            clock = usbb_phase_sample(&bpm);
+            sr = irq_save();
+            phase_local = clock;
+            phase_local_bpm = bpm;
+            phase_local_flags = usbb_tempo_flags();
+            phase_local_track = USBB_LOADED_TRACK;
+            phase_local_at = now;
+            irq_restore(sr);
+        }
+        usbb_quantized_play_tick();
         /* A stick pulled during playback can leave the stock UI on its
          * now-empty playback screen. Open Browse once the next mount arrives. */
         if (reopen_browse && C850_USB_MOUNTED) {
@@ -1259,6 +1400,14 @@ static void link_ui_tick(void)
         }
         return;
     }
+    phase_local = 0;
+    phase_local_flags = 0;
+    phase_peer = 0;
+    tempo_reference = 0;
+    usbb_tempo_tick(0, 0, 0);
+    usbb_quantized_play_tick();
+    if (usbb_link_status == OFF)
+        return;
     SELECT_KEYS &= ~0x100u;
     C850_K1 &= ~(C850_K1_BACK | C850_K1_BROWSE | C850_K1_INFO | C850_K1_TAG_LIST);
     C850_K2 &= ~(C850_K2_MENU | 8u);

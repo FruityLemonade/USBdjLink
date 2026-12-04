@@ -103,9 +103,12 @@ The bridge accepts up to eight drives. All USB sessions share the catalogue and 
 | Hello | The setup words carry the bridge process's 32-bit session ID (low half in `wValue`, high half in `wIndex`). The reply is `UDJL`, version 2, and the bulk IN and OUT endpoint addresses. A new session clears the previous mount and drive list. |
 | Read and write requests (types 0 and 1) | The big-endian word at request bytes 4–5 carries the drive's source ID. The bridge keeps each ID tied to one volume for the life of the process. |
 | Drive list request (type 2) | Offset is zero. Source is zero for the initial query and one for subsequent queries when the host advertises live lists. Request length is 548 bytes, received after the standard simple reply header. |
-| Drive list payload | One count byte, one flags byte, two reserved bytes and eight fixed 68-byte entries. Flags bit 0 advertises live lists. Each entry has a kind byte (1 = computer drive), low and high source-ID bytes, one reserved byte and 32 big-endian UTF-16 code units, zero-padded. A source-zero query returns only IDs representable by older firmware (1–255). |
+| Drive list payload | One count byte, one flags byte, two reserved bytes and eight fixed 68-byte entries. Flags bit 0 advertises live lists and bit 1 advertises shared metadata. Each entry has a kind byte (1 = computer drive), low and high source-ID bytes, one reserved byte and 32 big-endian UTF-16 code units, zero-padded. A source-zero query returns only IDs representable by older firmware (1–255). |
+| Shared metadata exchange (type 3) | Uses the mounted source ID, an offset of 512 times the played-marker cursor, a 512-byte request payload and a 512-byte response. Firmware sends this exchange only when the bridge advertises bit 1. |
 
 Both bridge transports use this protocol. The new bridge also accepts the original version 1 hello and serves its first export for those clients. See the [README](../README.md#play-an-export-over-the-rear-usb-b-port) for the current firmware build and emulator check.
+
+For shared metadata, the bridge keeps one played journal and one cue catalog per export in memory. Exchanges use big-endian 32-bit words. The request starts with the loaded rekordbox track ID, then an optional edit serial, operation, and target ID. Operation 1 marks a track played, 2 saves a memory cue or loop, and 3 deletes it. Cue edits include the changed record and the deck's pre-edit list so the bridge can seed existing cues on the first write. The reply returns up to 16 new played IDs and the latest cue revision and list for the loaded track. Decks apply replies to their runtime lists. The firmware leaves native USB-A writes on the stock path. Other USB-B block writes still use per-session overlays.
 
 For live lists, the firmware polls while the selector is open and while an export is mounted. A successful response that omits the mounted source triggers the normal detach sequence. If that happens during playback, the stock UI stays on its now-empty playback screen; the mod marks the detach and, once the next export finishes mounting, presses BROWSE once so the browser replaces the stale screen. macOS detection uses Disk Arbitration mount and removal events. The bridge opens the FAT partition read-only for each block read and checks its I/O Registry identity before use. Ejecting a drive removes its catalogue entry and invalidates that source's overlays on every deck.
 
@@ -166,6 +169,28 @@ While the deck task idles, the emulator's clock runs ahead of real time. The rel
 - Three more runs of 20 s each passed the same way.
 
 Two earlier runs, before the bridge's larger socket buffer, lost datagrams on the 286-sector write and failed, as described above. The resend path has not run yet, because no run since has dropped a packet. The first build (EP0 polls) had made 816 reads and the same 32 writes, and played for 40 s. Whether the audio is free of underruns was not measured.
+
+### Beat phase
+
+Hello byte 7 bit 0 advertises the phase extension to link protocol version 2. The bridge sends a 16-byte vendor control IN request (`0xC0/0x5E`) between bulk requests. The setup's `wValue` contains a four-bit request tag and the peer's 12-bit phase, measured in 1/1024 beats around a four-beat bar. `wIndex` contains the peer's effective beat period in milliseconds, or zero when there is no fresh peer sample.
+
+The reply is `UDJP`, the echoed value and index as two big-endian words, the local phase and local period in the same format as two big-endian words, and the snapshot's age as a 32-bit big-endian millisecond count. The bridge timestamps the snapshot using the transfer midpoint and advances it to the next peer request. A deck only publishes while playing forward at a stable speed with a resident rekordbox grid. The bridge and firmware expire phase timing after 160 ms.
+
+INFO Page 2 stages the normal loaded-track layout to access its bottom matrix pixels. After the standard serializers run, the phase hook replaces the `0x70..0x77` overview frames and the `0x60` red bitmap. SCIF1 adds the normal checksums. The hook passes through other views, including the waveform on INFO Page 1.
+
+### Tempo Sync
+
+Hello byte 7 bit 1 adds a 20-byte form of the same exchange. The low 14 bits of `wIndex` carry the peer's effective BPM × 25, with zero meaning unavailable. Bit 15 grants the receiver the follower role and bit 14 means another deck has the grant. The 16-byte reply prefix is unchanged, followed by two big-endian words for local flags (bit 0 requests the follower role) and local effective BPM × 100. The bridge grants one request at a time and releases the grant when the deck cancels, detaches, or stops renewing its request.
+
+The CDJ derives the pitch from the reference BPM and its unpitched grid BPM and checks the selected tempo range. It supplies the pitch to the stock speed calculation through command 9 at pool `0x0C0E4CF4`. Turning sync off or losing the reference holds the last pitch until the local fader crosses it. Pending and active sync state live in RAM.
+
+Beat Sync uses the same published grid phase. The follower compares the phases modulo one beat, smooths the error, and slews a correction onto the Tempo Sync pitch. The correction is capped at four percentage points and stays inside the selected range. Transport actions stay with the stock player. Fresh forward phase is required to reacquire after a pause, loop, or jog touch.
+
+Hello byte 7 bit 2 advertises a 24-byte phase reply for quantized starts and master handoff. The first 20 bytes retain the same layout. Reply flags 1, 2 and 3 indicate Beat Sync armed, following and playing, respectively. Bytes 20–23 hold the loaded track number as a big-endian word. In this form, both role bits set in `wIndex` mean the receiver is the master. The low bit of the request tag toggles when the bridge changes masters, and the remaining three bits sequence requests. The 16- and 20-byte forms remain available to older peers.
+
+The bridge retains the selected Beat Sync master while it reports transport playback on the same track. It promotes a playing, following Beat Sync deck when that master stops, changes track or loses its session. The deck keeps its current playback speed on promotion and uses fader pickup for the transfer back to local control. Phase timing expires independently of the sync role. Until fresh timing arrives, a follower holds pitch and waits to reapply phase correction.
+
+For a cued or paused follower with Quantize enabled, the key filter queues a Play edge against the extrapolated master phase. The player tick injects that edge into the stock Play handler shortly before the beat. A queued start is tied to the same master revision, track and cue position. Once both tracks play, the regular speed bend removes any remaining phase error.
 
 ### Pipe buffers
 

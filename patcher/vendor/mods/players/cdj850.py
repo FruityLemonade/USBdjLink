@@ -52,6 +52,8 @@ MAIN_PROFILE = ImageProfile(
 #               the DisplayTask text rows (usbb_link_display).
 #   0x0C10B3A8  USB function interrupt handler (0x0C10D298), read at
 #               0x0C10B222 in the USB interrupt dispatcher (usbb_link_irq).
+#   0x0C0E4CF4  BPM Lock / pitch command (0x0C0D1F14), read at 0x0C0E4AF4
+#               to obtain the pitch for stock transport (usbb_tempo_pitch).
 # The exfat mod's 25 type-3 backend pool words of the file-system dispatcher
 # 0x0C10E150..0x0C10ED9C (mods/exfat/cdj850/patch.py CALLS): the USB update
 # reads its file through these dispatchers, so in service mode the gate sends
@@ -64,7 +66,8 @@ EXFAT_POOLS = frozenset((
                  0x0C10EAA0, 0x0C10ECC8, 0x0C10ECD0, 0x0C10ECDC, 0x0C10ED94,
 ))
 GATED_BOOT_POOLS = frozenset((0x0C063124, 0x0C063128, 0x0C064DD8, 0x0C064DDC, 0x0C0F54D8,
-                              0x0C014E8C, 0x0C014E90, 0x0C0BE0CC, 0x0C064DBC, 0x0C10B3A8)) | EXFAT_POOLS
+                              0x0C014E8C, 0x0C014E90, 0x0C0BE0CC, 0x0C064DBC, 0x0C10B3A8,
+                              0x0C0E4CF4)) | EXFAT_POOLS
 
 # The DSP56371 program MAIN uploads over SHI as four contiguous big-endian
 # segments (0x0C155B28..0x0C1593A1, 0x3879 bytes). Segments 1-3 are stage

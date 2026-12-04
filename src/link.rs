@@ -18,6 +18,8 @@ use std::path::Path;
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::metadata::{self, Metadata};
+use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
 use crate::usbb::{listen, Relay};
 
@@ -27,8 +29,12 @@ const REPLY_MAGIC: u32 = 0x6744_6698;
 const CMD_READ: u16 = 0;
 const CMD_WRITE: u16 = 1;
 const CMD_LIST: u16 = 2;
+const CMD_METADATA: u16 = 3;
 const HELLO: [u8; 8] = [0xc0, 0x5b, 0, 0, 0, 0, 64, 0];
 const HELLO_MAGIC: &[u8; 4] = b"UDJL";
+const PHASE_CAPABILITY: u8 = 1;
+pub(crate) const TEMPO_SYNC_CAPABILITY: u8 = 2;
+pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
@@ -37,6 +43,7 @@ const DRIVE_BYTES: usize = 4 + NAME_UNITS * 2;
 const LIST_BYTES: usize = 4 + MAX_DRIVES * DRIVE_BYTES;
 const COMPUTER_DRIVE: u8 = 1;
 const LIVE_LIST: u16 = 1;
+const SHARED_METADATA: u8 = 2;
 const MAX_TRANSFER: u32 = u16::MAX as u32 * SECTOR as u32;
 const EIO: u32 = 5;
 /// Longest pause inside a write's data before the request is asked for again.
@@ -50,6 +57,7 @@ pub(crate) struct Export {
     /// Byte offset of the FAT partition in the image.
     base: u64,
     sectors: u64,
+    metadata: Mutex<Metadata>,
 }
 
 enum Backing {
@@ -90,6 +98,7 @@ impl Export {
             backing: Backing::Image(file),
             base,
             sectors: (len - base) / SECTOR,
+            metadata: Mutex::default(),
         })
     }
 
@@ -111,6 +120,7 @@ impl Export {
             backing: Backing::Usb(volume),
             base: 0,
             sectors: size / SECTOR,
+            metadata: Mutex::default(),
         })
     }
 
@@ -293,7 +303,7 @@ impl Drives {
 
 fn catalogue(drives: &Drives, extended: bool) -> [u8; LIST_BYTES] {
     let mut list = [0; LIST_BYTES];
-    list[1] = if drives.live { LIVE_LIST as u8 } else { 0 };
+    list[1] = SHARED_METADATA | if drives.live { LIVE_LIST as u8 } else { 0 };
     let visible = drives
         .exports
         .iter()
@@ -355,6 +365,10 @@ pub(crate) trait Transport {
     fn reset(&self) -> io::Result<()>;
     /// A control IN request on EP0.
     fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>>;
+    /// One phase sample, with a shorter deadline on the physical USB bus.
+    fn phase_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_in(setup, Instant::now() + Duration::from_millis(30))
+    }
     /// After the hello: take bulk IN packets from now on.
     fn start(&self, endpoints: &Endpoints) -> io::Result<()>;
     /// The next bulk IN packet.
@@ -375,7 +389,20 @@ impl Transport for Relay<'_> {
     }
 
     fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>> {
-        self.control(setup, &[], deadline)
+        self.control_matching(setup, &[], deadline, |data| {
+            !phase::is_reply(data) && (setup[1] != HELLO[1] || !data.starts_with(b"UDJS"))
+        })
+    }
+
+    fn phase_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        // QEMU schedules each stage in guest time. A slow guest can return the
+        // previous request after the bridge has already sent the next one.
+        self.control_matching(
+            setup,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            |data| phase::matches_reply(setup, data),
+        )
     }
 
     fn start(&self, endpoints: &Endpoints) -> io::Result<()> {
@@ -458,6 +485,7 @@ struct Player<'a> {
     name: &'a str,
     hello_setup: [u8; 8],
     overlays: HashMap<u16, Overlay>,
+    last_metadata_edit: u32,
     stats: Stats,
     reported: Instant,
 }
@@ -473,6 +501,7 @@ impl<'a> Player<'a> {
             name,
             hello_setup,
             overlays: HashMap::new(),
+            last_metadata_edit: 0,
             stats: Stats::default(),
             reported: Instant::now(),
         }
@@ -511,7 +540,7 @@ fn serve_request(
     let stats = &mut player.stats;
     let name = player.name;
     let mut write_data = Vec::new();
-    if request.kind == CMD_WRITE {
+    if request.kind == CMD_WRITE || request.kind == CMD_METADATA {
         // Consume the payload even for invalid writes. The shared catalogue is
         // only consulted once all packets arrive, so ejections can proceed.
         write_data.reserve_exact(request.length as usize);
@@ -569,6 +598,19 @@ fn serve_request(
     let aligned =
         request.offset.is_multiple_of(SECTOR) && u64::from(request.length).is_multiple_of(SECTOR);
     let first = request.offset / SECTOR;
+    if request.kind == CMD_METADATA {
+        let data = <&[u8; metadata::BYTES]>::try_from(write_data.as_slice());
+        let (Some(export), Ok(data)) = (export.filter(|_| version == 2 && aligned), data) else {
+            return reply(relay, ep, request.handle, EIO, &[]);
+        };
+        let cursor = usize::try_from(first).unwrap_or(usize::MAX);
+        let response = export.metadata.lock().unwrap().exchange(
+            cursor,
+            data,
+            &mut player.last_metadata_edit,
+        );
+        return reply(relay, ep, request.handle, 0, &response);
+    }
     let count = u64::from(request.length) / SECTOR;
     let in_range = aligned
         && first
@@ -635,12 +677,32 @@ fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<V
 }
 
 /// Serve exports to a deck in the emulator, through the relay on this UDP port.
-pub fn serve(paths: &[(&Path, Option<&str>)], port: u16) -> io::Result<()> {
+pub fn serve(paths: &[(&Path, Option<&str>)], ports: &[u16]) -> io::Result<()> {
     let exports = open_exports(paths, false)?;
-    let socket = listen(port)?;
-    serve_with(Drives::new(exports, None), || {
-        Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
-    })
+    let sockets = ports
+        .iter()
+        .copied()
+        .map(listen)
+        .collect::<io::Result<Vec<_>>>()?;
+    let drives = Arc::new(Mutex::new(Drives::new(exports, None)));
+    let peers = Arc::new(Peers::default());
+    let (done, results) = std::sync::mpsc::channel();
+    for socket in sockets {
+        let drives = Arc::clone(&drives);
+        let peers = Arc::clone(&peers);
+        let done = done.clone();
+        let name = format!("CDJ-850 relay {}", socket.local_addr()?.port());
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let result = serve_with(&drives, &peers, &name, || {
+                    Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
+                });
+                let _ = done.send(result);
+            })?;
+    }
+    drop(done);
+    results.recv().map_err(io::Error::other)?
 }
 
 /// Test fixture: volumes arrive as `add device label path` and `remove device`
@@ -679,7 +741,7 @@ pub fn fixture(port: u16) -> io::Result<()> {
         }
     });
     let socket = listen(port)?;
-    serve_with(drives, || {
+    serve_with(&Mutex::new(drives), &Peers::default(), "link", || {
         Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(120))
     })
 }
@@ -702,9 +764,10 @@ pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<
     };
     let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
     let library = Arc::clone(&drives);
+    let peers = Peers::default();
     UsbLink::serve_all(
         || drives.lock().unwrap().refresh(),
-        move |link, name| serve_player(link, &library, &mut Player::new(name)),
+        move |link, name| serve_player(link, &library, &peers, &mut Player::new(name)),
     )
 }
 
@@ -745,14 +808,15 @@ fn log_deck_state(relay: &impl Transport, name: &str) {
 }
 
 fn serve_with<T: Transport>(
-    drives: Drives,
+    drives: &Mutex<Drives>,
+    peers: &Peers,
+    name: &str,
     mut connect: impl FnMut() -> io::Result<T>,
 ) -> io::Result<()> {
-    let drives = Mutex::new(drives);
-    let mut player = Player::new("link");
+    let mut player = Player::new(name);
     loop {
         let relay = connect()?;
-        match serve_player(&relay, &drives, &mut player) {
+        match serve_player(&relay, drives, peers, &mut player) {
             Err(error) if error.kind() == ErrorKind::ConnectionAborted => {
                 println!("CDJ-850 detached; waiting for it again");
             }
@@ -764,20 +828,28 @@ fn serve_with<T: Transport>(
 fn serve_player(
     relay: &impl Transport,
     drives: &Mutex<Drives>,
+    peers: &Peers,
     player: &mut Player<'_>,
 ) -> io::Result<()> {
     let name = player.name;
+    let session_id = u32::from_le_bytes(player.hello_setup[2..6].try_into().unwrap());
+    let mut phase = phase::Session::new(peers, session_id);
     let mut stalled_hello = false;
+    let mut resuming_write = false;
+    let reads_at_attach = player.stats.reads;
     'attached: loop {
         let mut bad_hellos = 0;
-        let (version, ep) = loop {
+        let (version, ep, caps) = loop {
             // The hello also makes the deck send a pending request again.
             let hello = relay.reset().and_then(|()| {
                 relay.control_in(player.hello_setup, Instant::now() + Duration::from_secs(10))
             });
             match hello {
                 Ok(reply) => match parse_hello(&reply) {
-                    Ok(ep) => break ep,
+                    Ok((version, ep)) => {
+                        let caps = reply.get(7).copied().unwrap_or(0);
+                        break (version, ep, if version == 2 { caps } else { 0 });
+                    }
                     // Seen once right after the computer configured the deck.
                     Err(error) if bad_hellos < BAD_HELLO_RETRIES => {
                         bad_hellos += 1;
@@ -807,29 +879,53 @@ fn serve_player(
             }
         };
         relay.start(&ep)?;
+        let phase_enabled = caps & PHASE_CAPABILITY != 0;
         println!(
             "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
             ep.bulk_in, ep.bulk_out
         );
+        let mut next_phase = Instant::now() + phase::INTERVAL;
+        let mut refresh_at = Instant::now() + Duration::from_secs(5);
         loop {
-            let result = match relay.bulk_packet(Instant::now() + Duration::from_secs(5)) {
-                Ok(packet) => parse_request(&packet).and_then(|request| {
-                    serve_request(relay, &ep, version, drives, request, player)
-                }),
-                Err(error) if error.kind() == ErrorKind::TimedOut => {
-                    drives.lock().unwrap().refresh();
-                    Ok(())
-                }
+            // A deck cannot publish a link clock until it has mounted an
+            // export. Leave EP0 free while the deck opens the drive list.
+            let poll_phase = phase_enabled && player.stats.reads != reads_at_attach;
+            let deadline = if poll_phase {
+                next_phase.min(refresh_at)
+            } else {
+                refresh_at
+            };
+            let result = match relay.bulk_packet(deadline) {
+                Ok(packet) => match parse_request(&packet) {
+                    Ok(request) => {
+                        resuming_write = false;
+                        serve_request(relay, &ep, version, drives, request, player)
+                    }
+                    // The hello resets the deck's pipes, but any already sent
+                    // write fragments can still arrive before the new header.
+                    Err(_) if resuming_write => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Err(error) if error.kind() == ErrorKind::TimedOut => Ok(()),
                 Err(error) => Err(error),
             };
             match result {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => {
                     eprintln!("{name}: {error}, saying hello again");
+                    resuming_write = true;
                     log_deck_state(relay, name);
                     continue 'attached;
                 }
                 Err(error) => return Err(error),
+            }
+            if poll_phase && Instant::now() >= next_phase {
+                next_phase = Instant::now() + phase::INTERVAL;
+                phase.poll(relay, caps)?;
+            }
+            if Instant::now() >= refresh_at {
+                refresh_at = Instant::now() + Duration::from_secs(5);
+                drives.lock().unwrap().refresh();
             }
             if player.reported.elapsed() >= Duration::from_secs(5) {
                 player.reported = Instant::now();
@@ -924,13 +1020,27 @@ mod tests {
                 assert_eq!(&reply[8..16], &1u64.to_be_bytes());
                 reply[16..].to_vec()
             }
+
+            fn metadata(&self, drive: u16, words: &[u32]) -> Vec<u32> {
+                let mut payload = [0; metadata::BYTES];
+                for (bytes, word) in payload.chunks_exact_mut(4).zip(words) {
+                    bytes.copy_from_slice(&word.to_be_bytes());
+                }
+                self.request(CMD_METADATA, drive, payload.len(), &payload);
+                self.reply()
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                    .collect()
+            }
         }
 
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
         let export = Export::open(path, Some("Shared library")).unwrap();
         let mut original = [0; SECTOR as usize];
         export.read(0, &mut original, None).unwrap();
-        let drives = &Mutex::new(Drives::new(vec![export], None));
+        let other = Export::open(path, Some("Separate library")).unwrap();
+        let drives = &Mutex::new(Drives::new(vec![export, other], None));
+        let peers = &Peers::default();
         let sector = SECTOR as usize;
 
         std::thread::scope(|scope| {
@@ -944,7 +1054,7 @@ mod tests {
                         replies: outgoing,
                         ready: ready_signal,
                     };
-                    let result = serve_player(&link, drives, &mut Player::new(name));
+                    let result = serve_player(&link, drives, peers, &mut Player::new(name));
                     assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
                 });
                 TestDeck {
@@ -960,6 +1070,23 @@ mod tests {
             let second = connect("second player");
             second.request(CMD_LIST, 0, LIST_BYTES, &[]);
             assert_eq!(second.reply(), list);
+            assert_ne!(list[1] & 2, 0);
+
+            let track = 42;
+            assert_eq!(&first.metadata(1, &[track, 1, 1, track])[..2], &[1, track]);
+            assert_eq!(&second.metadata(1, &[track])[..2], &[1, track]);
+            assert_eq!(&second.metadata(2, &[track])[..19], &[0; 19]);
+
+            let save = [track, 2, 2, track, 1, 500, 700, 4, 5, 6, 7, 0];
+            first.metadata(1, &save);
+            let snapshot = second.metadata(1, &[track]);
+            assert_ne!(snapshot[17], 0);
+            assert_eq!(&snapshot[18..26], &[1, 1, 500, 700, 4, 5, 6, 7]);
+            let delete = [track, 1, 3, track, 1, 500, 700, 4, 5, 6, 7, 0];
+            second.metadata(1, &delete);
+            let after_retry = first.metadata(1, &save);
+            assert_ne!(after_retry[17], snapshot[17]);
+            assert_eq!(after_retry[18], 0);
 
             first.request(CMD_READ, 1, sector, &[]); // Leave this reply waiting on USB.
             second.request(CMD_READ, 1, sector, &[]);
@@ -977,6 +1104,7 @@ mod tests {
             let reconnected = connect("first player");
             reconnected.request(CMD_READ, 1, sector, &[]);
             assert_eq!(reconnected.reply(), original);
+            assert_eq!(reconnected.metadata(1, &[track]), after_retry);
         });
     }
 
@@ -990,6 +1118,7 @@ mod tests {
                 ),
                 base: 0,
                 sectors: 1,
+                metadata: Mutex::default(),
             }
         }
 
@@ -1003,7 +1132,7 @@ mod tests {
             .send(VolumeChange::Mounted("disk5s1".into(), export("Second")))
             .unwrap();
         drives.refresh();
-        assert_eq!(&catalogue(&drives, false)[..4], &[2, 1, 0, 0]);
+        assert_eq!(&catalogue(&drives, false)[..4], &[2, 3, 0, 0]);
         let list = catalogue(&drives, true);
         assert_eq!(list[0], 3);
         let second = 4 + 2 * DRIVE_BYTES;
