@@ -33,6 +33,8 @@ pub struct Metadata {
     played: Vec<u32>,
     played_ids: HashSet<u32>,
     cues: HashMap<u32, Cues>,
+    pub(crate) pending: Option<(u32, String)>,
+    pub(crate) pending_reported: bool,
 }
 
 impl Metadata {

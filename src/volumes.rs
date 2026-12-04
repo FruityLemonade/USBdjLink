@@ -96,20 +96,26 @@ fn media_id(bsd: &CStr) -> Option<u64> {
 pub(crate) struct Volume {
     bsd: CString,
     id: u64,
+    pub(crate) path: std::path::PathBuf,
 }
 
 impl Volume {
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if media_id(&self.bsd) != Some(self.id) || !self.path.is_dir() {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "USB volume was removed or remounted",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(&self) -> io::Result<File> {
         let path = format!("/dev/r{}", self.bsd.to_string_lossy());
         let file = File::open(path)?;
         // Check after opening so a recycled disk name cannot route reads to a
         // different stick. Close after each request to let macOS eject normally.
-        if media_id(&self.bsd) != Some(self.id) {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                "USB volume was removed",
-            ));
-        }
+        self.check()?;
         Ok(file)
     }
 }
@@ -182,7 +188,7 @@ impl Drop for Description {
 
 struct Watcher {
     changes: Sender<VolumeChange>,
-    mounted: HashMap<String, u64>,
+    mounted: HashMap<String, (u64, std::path::PathBuf)>,
 }
 
 impl Watcher {
@@ -209,22 +215,24 @@ impl Watcher {
             return;
         }
         let Some(id) = media_id(bsd) else { return };
-        if self.mounted.get(device) == Some(&id) {
-            return;
-        }
-        self.remove(device);
         let mut buf = [0; 1024];
         if unsafe {
             CFURLGetFileSystemRepresentation(path.cast(), 0, buf.as_mut_ptr(), buf.len() as _)
         } == 0
         {
+            self.remove(device);
             return;
         }
         let path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
         if !path.join("PIONEER/rekordbox/export.pdb").is_file() {
+            self.remove(device);
             return;
         }
+        if self.mounted.get(device) == Some(&(id, path.to_owned())) {
+            return;
+        }
+        self.remove(device);
         let size = description.number(unsafe { kDADiskDescriptionMediaSizeKey });
         let block = description.number(unsafe { kDADiskDescriptionMediaBlockSizeKey });
         let Some(size) = size.filter(|&size| size >= 512 && block == Some(512)) else {
@@ -237,10 +245,12 @@ impl Watcher {
         let volume = Volume {
             bsd: bsd.to_owned(),
             id,
+            path: path.to_owned(),
         };
         match Export::usb(volume, name, size) {
             Ok(export) => {
-                self.mounted.insert(device.to_owned(), id);
+                self.mounted
+                    .insert(device.to_owned(), (id, path.to_owned()));
                 let _ = self
                     .changes
                     .send(VolumeChange::Mounted(device.to_owned(), export));

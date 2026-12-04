@@ -10,14 +10,16 @@
 //!
 //! Two transports carry it: the emulator's UDP relay, and a real USB cable (nusb).
 use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::anlz;
+use crate::fat::{self, FileDevice};
 use crate::metadata::{self, Metadata};
 use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
@@ -62,14 +64,28 @@ pub(crate) struct Export {
 }
 
 enum Backing {
-    Image(File),
+    Image {
+        file: File,
+        path: PathBuf,
+        writable: bool,
+    },
     #[cfg(target_os = "macos")]
-    Usb(crate::volumes::Volume),
+    Usb {
+        volume: crate::volumes::Volume,
+        path: PathBuf,
+    },
 }
 
 impl Export {
     fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let (file, writable) =
+            match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(file) => (file, true),
+                Err(error) => match File::open(path) {
+                    Ok(file) => (file, false),
+                    Err(_) => return Err(error),
+                },
+            };
         let len = file.metadata()?.len();
         let mut sector0 = [0; SECTOR as usize];
         file.read_exact_at(&mut sector0, 0)?;
@@ -94,9 +110,16 @@ impl Export {
             (len - base) / SECTOR,
             path.display()
         );
+        if !writable {
+            eprintln!("Serving {name}: source is read-only; cue edits stay in bridge memory");
+        }
         Ok(Self {
             name,
-            backing: Backing::Image(file),
+            backing: Backing::Image {
+                file,
+                path: path.to_owned(),
+                writable,
+            },
             base,
             sectors: (len - base) / SECTOR,
             metadata: Mutex::default(),
@@ -116,9 +139,10 @@ impl Export {
                 "expected a 512-byte-sector FAT volume",
             ));
         }
+        let path = volume.path.clone();
         Ok(Self {
             name,
-            backing: Backing::Usb(volume),
+            backing: Backing::Usb { volume, path },
             base: 0,
             sectors: size / SECTOR,
             metadata: Mutex::default(),
@@ -129,9 +153,9 @@ impl Export {
         #[cfg(target_os = "macos")]
         let raw;
         let file = match &self.backing {
-            Backing::Image(file) => file,
+            Backing::Image { file, .. } => file,
             #[cfg(target_os = "macos")]
-            Backing::Usb(volume) => {
+            Backing::Usb { volume, .. } => {
                 raw = volume.open()?;
                 &raw
             }
@@ -162,6 +186,86 @@ impl Export {
         }
         Ok(())
     }
+
+    pub(crate) fn write_cues(&self, path: &str, cues: &[[u32; 7]]) -> io::Result<()> {
+        let relative = fat::relative_path(path)?;
+        match &self.backing {
+            Backing::Image {
+                path: image,
+                writable: true,
+                ..
+            } => {
+                let file = OpenOptions::new().read(true).write(true).open(image)?;
+                let device = FileDevice::new(file, self.base, self.sectors * SECTOR)?;
+                let volume = fat::Volume::new(device)?;
+                let current = volume.read_file(&relative)?;
+                let next = anlz::rewrite_memory_cues(&current, cues)?;
+                if next != current {
+                    volume.write_file(&relative, &next)?;
+                }
+                Ok(())
+            }
+            Backing::Image { writable: false, .. } => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "source is read-only",
+            )),
+            #[cfg(target_os = "macos")]
+            Backing::Usb { volume, path } => {
+                volume.check()?;
+                let target = path.join(&relative);
+                let current = std::fs::read(&target)?;
+                let next = anlz::rewrite_memory_cues(&current, cues)?;
+                if next != current {
+                    write_mount(&target, &next)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending(&self, metadata: &mut Metadata, name: &str) {
+        let Some((track, path)) = metadata.pending.clone() else {
+            return;
+        };
+        let cues = metadata.cue_list(track);
+        match self.write_cues(&path, &cues) {
+            Ok(()) => {
+                metadata.pending = None;
+                metadata.pending_reported = false;
+            }
+            Err(error) => {
+                if !metadata.pending_reported {
+                    eprintln!("{name}: cannot save cues to {path}: {error}");
+                    metadata.pending_reported = true;
+                }
+            }
+        }
+    }
+}
+
+fn write_mount(target: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "ANLZ path has no parent"))?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ANLZ0000.DAT");
+    let temp = parent.join(format!(".{name}.{}.usbdjlink-tmp", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn label_text(bytes: &[u8]) -> Option<String> {
@@ -487,6 +591,7 @@ struct Player<'a> {
     hello_setup: [u8; 8],
     overlays: HashMap<u16, Overlay>,
     last_metadata_edit: u32,
+    persist_cap: bool,
     stats: Stats,
     reported: Instant,
 }
@@ -503,6 +608,7 @@ impl<'a> Player<'a> {
             hello_setup,
             overlays: HashMap::new(),
             last_metadata_edit: 0,
+            persist_cap: false,
             stats: Stats::default(),
             reported: Instant::now(),
         }
@@ -605,11 +711,54 @@ fn serve_request(
             return reply(relay, ep, request.handle, EIO, &[]);
         };
         let cursor = usize::try_from(first).unwrap_or(usize::MAX);
-        let (response, _) = export.metadata.lock().unwrap().exchange(
-            cursor,
-            data,
-            &mut player.last_metadata_edit,
-        );
+        let path = metadata::path(data);
+        let mut metadata = export.metadata.lock().unwrap();
+        export.flush_pending(&mut metadata, name);
+        let (response, applied) =
+            metadata.exchange(cursor, data, &mut player.last_metadata_edit);
+        if let Some(applied) = applied {
+            if player.persist_cap {
+                match path {
+                    Some(path) => {
+                        let cues = metadata.cue_list(applied.track);
+                        match export.write_cues(&path, &cues) {
+                            Ok(()) => {
+                                if metadata
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|(track, _)| *track == applied.track)
+                                {
+                                    metadata.pending = None;
+                                    metadata.pending_reported = false;
+                                }
+                            }
+                            Err(error) => {
+                                let same = metadata.pending.as_ref()
+                                    == Some(&(applied.track, path.clone()));
+                                if !same || !metadata.pending_reported {
+                                    eprintln!(
+                                        "{name}: cannot save cue edit {} for track {} to \
+                                         {path}: {error}",
+                                        applied.operation, applied.track
+                                    );
+                                    metadata.pending_reported = true;
+                                }
+                                metadata.pending = Some((applied.track, path));
+                            }
+                        }
+                    }
+                    None => {
+                        if !metadata.pending_reported {
+                            eprintln!(
+                                "{name}: no ANLZ path for the cue edit; shared but not saved"
+                            );
+                            metadata.pending_reported = true;
+                        }
+                    }
+                }
+            }
+        }
+        drop(metadata);
         return reply(relay, ep, request.handle, 0, &response);
     }
     let count = u64::from(request.length) / SECTOR;
@@ -881,6 +1030,7 @@ fn serve_player(
         };
         relay.start(&ep)?;
         let phase_enabled = caps & PHASE_CAPABILITY != 0;
+        player.persist_cap = caps & PERSIST_CAPABILITY != 0;
         println!(
             "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}{}",
             ep.bulk_in,
@@ -1120,9 +1270,11 @@ mod tests {
         fn export(name: &str) -> Export {
             Export {
                 name: name.into(),
-                backing: Backing::Image(
-                    File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
-                ),
+                backing: Backing::Image {
+                    file: File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
+                    path: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+                    writable: false,
+                },
                 base: 0,
                 sectors: 1,
                 metadata: Mutex::default(),

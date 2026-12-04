@@ -452,6 +452,13 @@ fn normalize(path: &str) -> io::Result<Vec<String>> {
     Ok(parts)
 }
 
+pub(crate) fn relative_path(path: &str) -> io::Result<String> {
+    if !is_anlz(path) {
+        return Err(invalid("refusing to rewrite a non-ANLZ file"));
+    }
+    Ok(normalize(path)?.join("/"))
+}
+
 fn is_anlz(path: &str) -> bool {
     let name = path
         .strip_prefix("C:")
@@ -736,6 +743,16 @@ mod tests {
         device.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf, b"hello");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn relative_path_normalizes_the_drive_and_requires_an_anlz_name() {
+        assert_eq!(
+            relative_path("C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT").unwrap(),
+            "PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT"
+        );
+        assert!(relative_path("C:/PIONEER/USBANLZ/P07A/0001E2B4/OTHER.TXT").is_err());
+        assert!(relative_path("C:/PIONEER/../ANLZ0000.DAT").is_err());
     }
 
     #[test]
