@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+mod anlz;
+mod fat;
 mod link;
 mod metadata;
 mod nbd;
