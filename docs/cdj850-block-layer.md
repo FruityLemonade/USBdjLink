@@ -120,6 +120,10 @@ For live lists, the firmware polls while the selector is open and while an expor
 
 In QEMU, the check displayed both exports, played `SECOND104` from the second image, returned to the drive list with BACK, and played `GRID128` from the first image. It also checked both exit gestures, re-entry from stock PC mode, and a bridge restart during a mount. A hotplug run inserts a stick into an empty selector, ejects the source above the highlighted one without moving the selection, pulls the playing source and lands on the refreshed selector, then reinserts a stick under a reused BSD device name and plays from it. In the reinsertion case the deck was playing when the source disappeared, so the mod reopened Browse on the new mount. The emulator forgets the previous USB-A attach report when PB10 selects USB-B so an inserted stick is detected again when USB-A resumes. The SH7263 cache model reported zero coherency findings through drive selection and mount.
 
+### Synthesized volumes (folders and LAN players)
+
+A folder export and a LAN player's slot are served as a read-only FAT32 volume built by the bridge (`src/vfat.rs`): 32 KiB clusters, at least 65,600 clusters so the deck sees FAT32, every directory and file contiguous, FAT sectors computed from the extent table. The deck finds rekordbox's files by their 8.3 names, so a short name must be the plain truncation a stock formatter writes (`REKORDBO`, `EXPORT  PDB`, with the long name beside it). With `~1` tails (`REKORD~1`, `EXPORT~1.PDB`) the deck opened the root and `PIONEER`, never read `export.pdb`, and fell back to the folder browser. A tail is used only on a clash, where a stock stick would have one too. As on an image, the deck writes a file of its own on mount; those writes go to the per-deck overlay. A LAN slot's files come from the names in its `export.pdb`, because players answer `READDIR` with `PROC_UNAVAIL`. Set `USBDJLINK_TRACE=1` to log every request's sector range.
+
 ## USB-B link check
 
 These results describe the original single-export prototype.
@@ -162,7 +166,7 @@ The redirected function interrupt handler sets up pipes 4 and 5 once the device 
 
 `cdj850-bridge link EXPORT.img` serves the first FAT partition of the image (behind an MBR when there is one). Writes go to an overlay in memory, the same behaviour as QEMU's `snapshot=on`.
 
-**The emulator's relay.** `hw/cdj/common/usbf_host.c` in the emulator checkout now also finds a vendor interface's bulk endpoints and polls its IN endpoint, as it does for MIDI and HID. Its `configured` line gains `vendor_in=` and `vendor_out=`. This change is uncommitted there. The relay polls up to 19 packets an IN endpoint per 1 ms tick, so a write moves about 1.2 KB a tick, where EP0 moved 64 bytes. It hands the deck one OUT datagram per tick, so a reply of up to 1 KiB costs one tick.
+**The emulator's relay.** `hw/cdj/common/usbf_host.c` in the emulator checkout now also finds a vendor interface's bulk endpoints and polls its IN endpoint, as it does for MIDI and HID. Its `configured` line gains `vendor_in=` and `vendor_out=`. This change is uncommitted there. The relay polls up to 19 packets an IN endpoint per 1 ms tick, so a write moves about 1.2 KB a tick, where EP0 moved 64 bytes. It used to hand the deck one OUT packet per tick; it now hands over up to 19, as a full-speed frame carries, until the deck refuses one (NAK), and the next one is tried on the next tick. It also models `DBLB` on a receiving pipe: a second packet waits in the other buffer while the deck reads the first.
 
 While the deck task idles, the emulator's clock runs ahead of real time. The relay does not wait for the bridge, so on a long write it can overrun the bridge's socket. The macOS UDP counters showed hundreds of drops on runs that failed. The bridge asks for an 8 MiB receive buffer. If a write's data still pauses for 500 ms, it says hello again, and the deck sends the pending request and its data again. On a real computer USB does not drop packets, so this never triggers there.
 
@@ -208,10 +212,20 @@ The link's buffers fit next to the stock ones; no change was needed. The SH7263 
 | 3 | `0x83` bulk IN, 64 bytes (MIDI) | `0x4013` | `0x000B` | `0x0B` |
 | 6 | `0x06` interrupt OUT, 36 bytes (HID) | `0x8006` | `0xFC04` | `0x04` (fixed) |
 | 7 | `0x87` interrupt IN, 20 bytes (HID) | `0x8017` | `0xFC05` | `0x05` (fixed) |
-| 4 | `0x04` bulk OUT, the link | `0x4004` | `0x1C40` | `0x40`–`0x47` |
-| 5 | `0x85` bulk IN, the link | `0x4015` | `0x0048` | `0x48` |
+| 4 | `0x04` bulk OUT, the link (1.45, double-buffered) | `0x4204` | `0x0040` | `0x40`–`0x41` |
+| 5 | `0x85` bulk IN, the link (1.45, double-buffered) | `0x4215` | `0x0042` | `0x42`–`0x43` |
 
 The emulator check's exit dump showed the same values for pipes 3 to 7; the check now reports them under `pipes`. Pipe 1 never shows there, because the relay's host does not select the audio alternate setting, but a computer that streams audio to the deck would. Its buffer is three blocks (192 bytes) for a 200-byte maximum packet, a stock quirk the link does not touch. The register offsets the mod uses (`PIPECFG` `+0x66`, `PIPEBUF` `+0x68`, `PIPEMAXP` `+0x6A`) match the manual's register table.
+
+### Load speed
+
+A track load is many small reads. Loading GRID128 and playing 10 s in the emulator took about 1,400 requests: 632 reads of 4 sectors, 518 of 12, 208 of 1, and 31 writes (the deck's own file on mount, 420 KiB). The 4- and 12-sector reads alternate in order through a file, 8 KiB per pair, and two files are read side by side. Each request costs a 28-byte request packet, the reply, and the deck's wait, which checks for completion in 1 ms steps of `0x0C0CE5E8` (the RTOS's timed wait; task state `0x32`).
+
+Up to 1.44 each link pipe had one 64-byte buffer. The host's next OUT packet was refused (NAK) until the interrupt handler had read the last one out, and the host retries a refused packet only later. 1.45 gives both pipes two buffers (`DBLB`), still inside the blocks the link used before. `link_receive()` takes every packet already there behind one `CFIFO` switch (up to 16), and `in_next()` fills both IN buffers. In the emulator, with its host sending up to 19 packets a tick, opening the library took 3,267 guest ms (was 3,388) and the load key to playback took 973 ms (was 1,166). The emulator's numbers only compare builds; a deck's speed depends on the real host's retry timing, which has not been measured.
+
+Waking the waiting task from the interrupt instead of the 1 ms step would save up to a millisecond a request. It needs an RTOS wake-up call that is safe from the USB interrupt, and none has been identified.
+
+For a LAN player, the bridge reads each file in 16 KiB chunks and keeps the last 2 MiB. Once a file is read in order, it fetches the next four chunks in the background, so the deck's next reads usually find them already there.
 
 ## Next step
 

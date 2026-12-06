@@ -1,6 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 mod anlz;
 mod fat;
+#[cfg(feature = "lan")]
+mod lan;
+#[cfg(not(feature = "lan"))]
+mod lan {
+    //! Built without the `lan` feature: no player media.
+    #[derive(Clone, Debug, Default)]
+    pub struct Options;
+    impl Options {
+        pub(crate) fn enabled(&self) -> bool {
+            false
+        }
+    }
+    pub(crate) fn watch(
+        _: Options,
+        _: std::sync::mpsc::Sender<crate::link::VolumeChange>,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 mod link;
 mod metadata;
 mod nbd;
@@ -8,6 +27,7 @@ mod pdb;
 mod phase;
 mod usb;
 mod usbb;
+mod vfat;
 #[cfg(target_os = "macos")]
 mod volumes;
 
@@ -16,8 +36,10 @@ use std::path::Path;
 
 const USAGE: &str =
     "usage: cdj850-bridge serve EXPORT.img [PORT] | probe [PORT] | read-sector EXPORT.img [PORT]\n\
-     cdj850-bridge link [--port PORT]... (EXPORT.img | --drive NAME=PATH)...\n\
-     cdj850-bridge link-usb [--auto-usb] [EXPORT.img | --drive NAME=PATH]...";
+     cdj850-bridge link [--port PORT]... [--lan | --lan-interface IF] (EXPORT | --drive NAME=PATH)...\n\
+     cdj850-bridge link-usb [--auto-usb] [--lan | --lan-interface IF] [EXPORT | --drive NAME=PATH]...\n\
+     EXPORT is a FAT image, or a folder served read-only. --lan adds the media in\n\
+     Pro DJ Link players on the network.";
 
 fn port(arg: Option<&String>, default: u16) -> io::Result<u16> {
     arg.map_or(Ok(default), |arg| {
@@ -30,6 +52,8 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
     let mut exports = Vec::new();
     let mut relay_ports = Vec::new();
     let mut auto_usb = args.is_empty() && !emulator;
+    #[cfg_attr(not(feature = "lan"), allow(unused_mut))]
+    let mut lan = lan::Options::default();
     // Keep the original `link FILE PORT` invocation.
     if emulator && args.len() == 2 && !args[0].starts_with('-') {
         if let Ok(legacy_port) = args[1].parse() {
@@ -61,6 +85,22 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
                 args = &args[1..];
             }
             "--auto-usb" if !emulator => auto_usb = true,
+            #[cfg(feature = "lan")]
+            "--lan" => lan.interface = Some(String::new()),
+            #[cfg(feature = "lan")]
+            "--lan-interface" if !args.is_empty() => {
+                lan.interface = Some(args[0].clone());
+                args = &args[1..];
+            }
+            // Read one player directly, with its portmapper on PORT (111 on
+            // real hardware). For tests against a local NFS server.
+            #[cfg(feature = "lan")]
+            "--lan-peer" if !args.is_empty() => {
+                let (ip, portmap) = args[0].split_once(':').unwrap_or((&args[0], "111"));
+                let bad = || io::Error::new(io::ErrorKind::InvalidInput, "expected --lan-peer IP[:PORT]");
+                lan.peers.push((ip.parse().map_err(|_| bad())?, portmap.parse().map_err(|_| bad())?));
+                args = &args[1..];
+            }
             _ if !arg.starts_with('-') => exports.push((Path::new(arg), None)),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
         }
@@ -69,9 +109,9 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
         if relay_ports.is_empty() {
             relay_ports.push(27020);
         }
-        link::serve(&exports, &relay_ports)
+        link::serve(&exports, &relay_ports, lan)
     } else {
-        link::serve_usb(&exports, auto_usb)
+        link::serve_usb(&exports, auto_usb, lan)
     }
 }
 
@@ -93,6 +133,10 @@ fn run() -> io::Result<()> {
         }
         [command, rest @ ..] if command == "link" => run_link(rest, true),
         [command, rest @ ..] if command == "link-usb" => run_link(rest, false),
+        #[cfg(debug_assertions)]
+        [command, folder, out] if command == "dump-volume" => {
+            link::dump_volume(Path::new(folder), Path::new(out))
+        }
         #[cfg(debug_assertions)]
         [command, rest @ ..] if command == "fixture" && rest.len() <= 1 => {
             link::fixture(port(rest.first(), 27020)?)

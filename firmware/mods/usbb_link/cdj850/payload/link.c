@@ -141,16 +141,22 @@ enum {
     READ_DATA = 1, READ_STATUS = 2,
     FIFO_TX = 0x20, FIFO_BVAL = 0x8000, FIFO_BCLR = 0x4000, FIFO_FRDY = 0x2000,
     FIFO_DTLN = 0x0FFF, FIFO_SEL_MASK = 0x002F,       /* ISEL and all of CURPIPE */
-    FIFO_MBW = 0x0C00, SELECT_SETTLE = 200, DRAIN_PACKETS = 8, CFIFO_SPIN = 100000, PIPE_SPIN = 10000,
+    FIFO_MBW = 0x0C00, SELECT_SETTLE = 200, DRAIN_PACKETS = 16, CFIFO_SPIN = 100000, PIPE_SPIN = 10000,
     EP0_SPIN = 100000,                          /* BEMP polls between packets */
     PID_BUF = 1, PID_STALL = 2, CCPL = 4, PIPE_ACLRM = 0x0200, PIPE_SQCLR = 0x0100, PIPE_BSTS = 0x8000,
-    CFG_BULK = 0x4000, CFG_TX = 0x0010, DVSQ_ADDRESS = 0x20,
+    CFG_BULK = 0x4000, CFG_DBLB = 0x0200, CFG_TX = 0x0010, DVSQ_ADDRESS = 0x20,
 };
 
+/* Both link pipes are double-buffered (DBLB), two 64-byte buffers each, inside
+ * blocks 0x40-0x48 that the link has used since 1.28 (in PC mode the stock
+ * pipes 3, 6 and 7 use blocks 0x0B, 4 and 5). With one buffer the host's next
+ * packet is refused (NAK) until the interrupt handler has read the last one
+ * out, and the host retries it only later. With two the host fills one
+ * buffer while the deck reads the other. */
 enum {
-    OUT_CFG = CFG_BULK | (OUT_EP & 0xF), OUT_BUF = (7u << 10) | 0x40,
-    IN_CFG = CFG_BULK | CFG_TX | (IN_EP & 0xF), IN_BUF = 0x48,
-    CFG_MASK = 0xC01F, BUF_MASK = 0x7CFF, PID_MASK = 3,
+    OUT_CFG = CFG_BULK | CFG_DBLB | (OUT_EP & 0xF), OUT_BUF = 0x40,
+    IN_CFG = CFG_BULK | CFG_DBLB | CFG_TX | (IN_EP & 0xF), IN_BUF = 0x42,
+    CFG_MASK = 0xC21F, BUF_MASK = 0x7CFF, PID_MASK = 3,
 };
 
 enum { REQUEST_MAGIC = 0x25609513, REPLY_MAGIC = 0x67446698, HELLO_MAGIC = 0x55444A4C };
@@ -243,11 +249,11 @@ static void link_pipe_setup(void)
     PIPECTR(IN_PIPE) = 0;
     PIPESEL = OUT_PIPE;
     PIPECFG = OUT_CFG;                          /* bulk, receive */
-    PIPEBUF = OUT_BUF;                          /* 512 bytes at block 0x40 */
+    PIPEBUF = OUT_BUF;                          /* 2 x 64 bytes at block 0x40 */
     PIPEMAXP = BULK_PACKET;
     PIPESEL = IN_PIPE;
     PIPECFG = IN_CFG;
-    PIPEBUF = IN_BUF;                           /* 64 bytes at block 0x48 */
+    PIPEBUF = IN_BUF;                           /* 2 x 64 bytes at block 0x42 */
     PIPEMAXP = BULK_PACKET;
     PIPESEL = sel;
     pipe_restart(OUT_PIPE);
@@ -346,10 +352,23 @@ static void cfifo_restore(u16 sel)
     select_settle();
 }
 
+/* After a buffer of the selected pipe is done the port moves to the pipe's
+ * other buffer by itself; BSTS says whether that one is ready, FRDY follows. */
+static int next_buffer(unsigned pipe)
+{
+    unsigned i;
+
+    if (!(PIPECTR(pipe) & PIPE_BSTS))
+        return 0;
+    for (i = 0; i < PIPE_SPIN && !(CFIFOCTR & FIFO_FRDY); i++)
+        ;
+    return (CFIFOCTR & FIFO_FRDY) != 0;
+}
+
 static void link_receive(void)
 {
     u16 sel = CFIFOSEL;
-    unsigned n, i;
+    unsigned n, packets = 0;
 
     BRDYSTS = (u16)~(1u << OUT_PIPE);
     if (!cfifo_pipe(OUT_PIPE)) {
@@ -361,15 +380,19 @@ static void link_receive(void)
         cfifo_restore(sel);
         return;
     }
-    n = CFIFOCTR & FIFO_DTLN;
-    usbb_link_receives++;
-    while (n--) {
-        rx_acc = (rx_acc << 8) | CFIFO;
-        if (++rx_bytes == 4) {
-            rx_bytes = 0;
-            rx_word(rx_acc);
+    /* Every packet already here, behind one port switch: the host fills
+     * one buffer while this reads the other. */
+    do {
+        n = CFIFOCTR & FIFO_DTLN;
+        usbb_link_receives++;
+        while (n--) {
+            rx_acc = (rx_acc << 8) | CFIFO;
+            if (++rx_bytes == 4) {
+                rx_bytes = 0;
+                rx_word(rx_acc);
+            }
         }
-    }
+    } while (++packets < DRAIN_PACKETS && next_buffer(OUT_PIPE));
     cfifo_restore(sel);
 }
 
@@ -399,11 +422,12 @@ static u32 in_left;
 static void in_next(void)
 {
     u16 sel = CFIFOSEL;
-    unsigned i, n;
+    unsigned i, n, packets = 0;
 
     if (!pipe_ready || (!header_due && !in_left))
         return;
-    if (cfifo_pipe(IN_PIPE)) {
+    if (cfifo_pipe(IN_PIPE)) do {
+        /* Up to both buffers: the host takes one while the other fills. */
         if (header_due) {
             header_due = 0;
             for (i = 0; i < HEADER_BYTES; i++)
@@ -418,7 +442,7 @@ static void in_next(void)
             if (n < BULK_PACKET)
                 CFIFOCTR = FIFO_BVAL;
         }
-    }
+    } while (++packets < 2 && (header_due || in_left) && next_buffer(IN_PIPE));
     cfifo_restore(sel);
 }
 
@@ -471,13 +495,9 @@ static void link_poll(void)
 {
     if (!pipe_ready)
         return;
-    unsigned n;
-
     link_guard();
-    /* The computer refills the OUT buffer within microseconds of a read:
-     * take what has already arrived instead of one packet per wake-up. */
-    for (n = 0; n < DRAIN_PACKETS &&
-                ((BRDYSTS & (1u << OUT_PIPE)) || (PIPECTR(OUT_PIPE) & PIPE_BSTS)); n++)
+    /* link_receive() takes every packet already here, up to DRAIN_PACKETS. */
+    if ((BRDYSTS & (1u << OUT_PIPE)) || (PIPECTR(OUT_PIPE) & PIPE_BSTS))
         link_receive();
     if ((header_due || in_left) && (PIPECTR(IN_PIPE) & PIPE_BSTS))
         in_next();

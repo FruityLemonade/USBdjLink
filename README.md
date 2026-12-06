@@ -121,7 +121,7 @@ cargo build --locked
   --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
 ```
 
-To drive the emulator yourself, start the bridge and boot the deck with this flash and `CDJ_USBF_HOST=27020`. Both bridge commands accept up to eight images. An unnamed image uses its FAT volume label, with the file stem as a fallback.
+To drive the emulator yourself, start the bridge and boot the deck with this flash and `CDJ_USBF_HOST=27020`. Both bridge commands accept up to eight images. An unnamed image uses its FAT volume label, with the file stem as a fallback. A folder holding an export works in place of an image: the bridge presents it as a read-only FAT32 volume, so cue edits and History stay in bridge memory.
 
 ```sh
 cargo run --locked -- link /tmp/cdj850-export.img --drive 'SECOND SET=/tmp/second-export.img'
@@ -209,6 +209,18 @@ The deck mounts one source at a time. Return to the selector with **BACK** from 
 
 Add `--auto-usb` when combining automatic detection with explicit images, for example `sudo ./target/release/cdj850-bridge link-usb --auto-usb /tmp/cdj850-export.img`. Images and sticks share the eight-entry selector.
 
+### Browse a LAN player's stick
+
+Add `--lan` to either bridge command to list the USB and SD media of Pro DJ Link players on the network, such as a CDJ-2000 or an XDJ-1000, in each 850's selector as `USB at PLAYER2` or `SD at PLAYER2`. Use `--lan-interface en5` to pick the network interface instead of guessing. The bridge only listens for players and reads their media over NFS; it never announces itself, so it cannot take a player number. A player's stick is read-only: cue edits and History made on the 850 stay in bridge memory.
+
+```sh
+sudo ./target/release/cdj850-bridge link-usb --auto-usb --lan
+```
+
+Players export their media without sharing a directory listing, so the bridge builds each drive from the files that `export.pdb` names: audio, analysis and artwork. Other files on the stick are not visible. The bridge checks each mounted slot every 3 seconds and replaces the drive when the stick is ejected or its export changes. This has run only in the emulator against a loopback NFS server (`tools/check_usbb_lan.py`), not yet against a physical player.
+
+LAN support uses [prolink](https://github.com/usr-ein/prolink), which is GPL-3.0-only, so a bridge built with it is distributed under GPL-3.0. `cargo build --no-default-features` builds the bridge without LAN support under GPL-2.0-or-later.
+
 ## Design for playback over USB-B
 
 1. **Keep the FAT volume and switch its backing transport.** The current browser resolves tracks through `export.pdb` and loads their analysis and audio through the same mounted filesystem. The block I/O adapter is the volume's driver function at `vol+0x18`, the stock SCSI dispatcher `0x0C01D2BC`. Both FAT and HFS+ read through it. A payload driver can mount the USB-B medium as drive `C` by replaying the stock attach sequence in `usbh_msc_attach_drive` (`0x0C01CC54`), so the stock USB source UI works unchanged. The 850 stays electrically in USB device mode. The `usbb_ramdisk` mod checks this in the emulator. With USB-A empty, it mounts a FAT image from RAM as drive `C` through a payload driver, and the deck selects USB, loads and plays from it. See [the block layer notes](docs/cdj850-block-layer.md) for the addresses, the mount sequence and how to rerun the check.
@@ -221,6 +233,6 @@ The first USB-B playback milestone is a title from a computer-hosted playlist lo
 ## Open-source components and prior work
 
 - **rekordbox exports and fixtures.** Keep real rekordbox exports intact. The repository's fixture builder already uses [baken](https://github.com/M-Igashi/baken), which can write the conventional Device Library and reuse existing analysis files. This provides a way to generate test exports with a known grid and cue positions.
-- **LAN integration.** [prolink](https://github.com/usr-ein/prolink) has Rust implementations of discovery, virtual-player behavior, dbserver and NFS. Its `prolink-rekordbox` crate also reads the library and analysis files independently of the deck. Verify its client path against one LAN deck first, then use its server support to advertise a computer-hosted export. The first 850 test only needs the local image.
+- **LAN integration.** [prolink](https://github.com/usr-ein/prolink) has Rust implementations of discovery, virtual-player behavior, dbserver and NFS. Its `prolink-rekordbox` crate also reads the library and analysis files independently of the deck. The bridge uses its discovery, NFS client and library reader for `--lan`, and its NFS server as the loopback player in `tools/check_usbb_lan.py`. Its server support can later advertise a computer-hosted export to LAN players.
 - **USB device implementation.** Keep the 850's existing enumeration and use the Linux [R8A66597 gadget driver](https://github.com/torvalds/linux/blob/master/drivers/usb/gadget/udc/r8a66597-udc.c) as a reference for pipe and FIFO behavior. Use the SH7263 register offsets already implemented by the emulator.
 - **USB Link Export precedent.** Pioneer shipped [USB Link Export on the CDJ-2000NXS2](https://www.pioneerdj.com/en/news/2016/cdj-2000nxs2-driver-update/). A descriptor and traffic capture from that setup could help identify the transport. Pioneer’s release note establishes the feature but provides no specification for the USB protocol or CDJ-850 compatibility.

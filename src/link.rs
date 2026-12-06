@@ -27,6 +27,7 @@ use crate::pdb::{self, PdbFile};
 use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
 use crate::usbb::{listen, Relay};
+use crate::vfat::{self, VirtualFat};
 
 const SECTOR: u64 = 512;
 const REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -77,10 +78,15 @@ enum Backing {
         volume: crate::volumes::Volume,
         path: PathBuf,
     },
+    /// A FAT32 volume synthesized from files (a folder, or a LAN player's stick).
+    Virtual(VirtualFat),
 }
 
 impl Export {
     fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
+        if path.is_dir() {
+            return Self::folder(path, name);
+        }
         let (file, writable) = match OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => (file, true),
             Err(error) => match File::open(path) {
@@ -159,6 +165,49 @@ impl Export {
         Ok(export)
     }
 
+    /// Serve a folder holding an export as a read-only FAT32 volume.
+    fn folder(path: &Path, name: Option<&str>) -> io::Result<Self> {
+        let (source, files) = vfat::Folder::scan(path)?;
+        let name = name.map(str::to_owned).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("FOLDER")
+                .to_owned()
+        });
+        if !files.iter().any(|file| {
+            PDB_PATHS
+                .iter()
+                .any(|pdb| file.path[1..].eq_ignore_ascii_case(pdb))
+        }) {
+            eprintln!("Serving {name}: {} has no rekordbox export.pdb", path.display());
+        }
+        let export = Self::synthesized(name, VirtualFat::new(&path_label(path), &files, Box::new(source)));
+        println!(
+            "Serving {}: {} files of {} as a read-only volume",
+            export.name,
+            export.file_count(),
+            path.display()
+        );
+        Ok(export)
+    }
+
+    pub(crate) fn synthesized(name: String, fat: VirtualFat) -> Self {
+        Self {
+            name,
+            base: 0,
+            sectors: fat.sectors(),
+            backing: Backing::Virtual(fat),
+            metadata: Mutex::default(),
+        }
+    }
+
+    fn file_count(&self) -> usize {
+        match &self.backing {
+            Backing::Virtual(fat) => fat.file_count(),
+            _ => 0,
+        }
+    }
+
     /// Run `edit` on the export's rekordbox database, written in place.
     fn with_pdb<T>(&self, edit: impl FnOnce(&mut dyn PdbFile) -> io::Result<T>) -> io::Result<T> {
         match &self.backing {
@@ -181,7 +230,8 @@ impl Export {
             }
             Backing::Image {
                 writable: false, ..
-            } => Err(io::Error::new(
+            }
+            | Backing::Virtual(_) => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "source is read-only",
             )),
@@ -248,16 +298,17 @@ impl Export {
     fn read(&self, sector: u64, buf: &mut [u8], overlay: Option<&Overlay>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let raw;
-        let file = match &self.backing {
+        let file: &dyn fat::BlockDevice = match &self.backing {
             Backing::Image { file, .. } => file,
             #[cfg(target_os = "macos")]
             Backing::Usb { volume, .. } => {
                 raw = volume.open()?;
                 &raw
             }
+            Backing::Virtual(fat) => fat,
         };
         let Some(overlay) = overlay else {
-            return file.read_exact_at(buf, self.base + sector * SECTOR);
+            return file.read_at(self.base + sector * SECTOR, buf);
         };
         let width = SECTOR as usize;
         let mut start = 0;
@@ -266,18 +317,18 @@ impl Export {
                 continue;
             };
             if start < i {
-                file.read_exact_at(
-                    &mut buf[start * width..i * width],
+                file.read_at(
                     self.base + (sector + start as u64) * SECTOR,
+                    &mut buf[start * width..i * width],
                 )?;
             }
             buf[i * width..(i + 1) * width].copy_from_slice(data);
             start = i + 1;
         }
         if start * width < buf.len() {
-            file.read_exact_at(
-                &mut buf[start * width..],
+            file.read_at(
                 self.base + (sector + start as u64) * SECTOR,
+                &mut buf[start * width..],
             )?;
         }
         Ok(())
@@ -303,7 +354,8 @@ impl Export {
             }
             Backing::Image {
                 writable: false, ..
-            } => Err(io::Error::new(
+            }
+            | Backing::Virtual(_) => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "source is read-only",
             )),
@@ -342,6 +394,29 @@ impl Export {
 }
 
 const PDB_PATHS: [&str; 2] = ["PIONEER/rekordbox/export.pdb", ".PIONEER/rekordbox/export.pdb"];
+
+fn path_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_uppercase()
+}
+
+/// A plain file read as a block device, for [`Export::read`].
+impl fat::BlockDevice for File {
+    fn len(&self) -> u64 {
+        self.metadata().map_or(0, |meta| meta.len())
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.write_all_at(buf, offset)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
 
 struct ImagePdb {
     volume: fat::Volume<FileDevice>,
@@ -512,7 +587,7 @@ impl Drives {
     fn remove(&mut self, device: &str) {
         if let Some(id) = self.volumes.remove(device) {
             if let Some(export) = self.exports.remove(&id) {
-                println!("USB volume removed: {} ({device})", export.name);
+                println!("Drive removed: {} ({device})", export.name);
             }
         }
     }
@@ -525,11 +600,11 @@ impl Drives {
                     self.remove(&device);
                     // A stale deck request must never reach a different stick.
                     let Some(id) = self.next_id else {
-                        eprintln!("USB volume {device}: bridge session ran out of source IDs");
+                        eprintln!("Drive {device}: bridge session ran out of source IDs");
                         continue;
                     };
                     self.next_id = id.checked_add(1);
-                    println!("USB volume available: {} ({device})", export.name);
+                    println!("Drive available: {} ({device})", export.name);
                     self.volumes.insert(device, id);
                     self.exports.insert(id, Arc::new(export));
                 }
@@ -540,7 +615,7 @@ impl Drives {
                     for (_, id) in self.volumes.drain() {
                         self.exports.remove(&id);
                     }
-                    eprintln!("USB volume detection stopped");
+                    eprintln!("Drive detection stopped");
                 }
             }
         }
@@ -918,6 +993,9 @@ fn serve_request(
         && first
             .checked_add(count)
             .is_some_and(|end| export.as_ref().is_some_and(|export| end <= export.sectors));
+    if std::env::var_os("USBDJLINK_TRACE").is_some() {
+        eprintln!("{name}: trace kind {} drive {drive} sector {first} count {count}", request.kind);
+    }
     match request.kind {
         CMD_READ => {
             stats.reads += 1;
@@ -965,8 +1043,8 @@ fn serve_request(
     }
 }
 
-fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<Vec<Export>> {
-    if paths.len() > MAX_DRIVES || (paths.is_empty() && !auto_usb) {
+fn open_exports(paths: &[(&Path, Option<&str>)], live: bool) -> io::Result<Vec<Export>> {
+    if paths.len() > MAX_DRIVES || (paths.is_empty() && !live) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!("expected 1 to {MAX_DRIVES} export images"),
@@ -978,15 +1056,51 @@ fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<V
         .collect()
 }
 
+/// Merge the sources of drives that come and go: computer sticks and LAN players.
+fn volume_changes(auto_usb: bool, lan: Lan) -> io::Result<Option<Receiver<VolumeChange>>> {
+    if !auto_usb && !lan.enabled() {
+        return Ok(None);
+    }
+    let (sender, changes) = std::sync::mpsc::channel();
+    if auto_usb {
+        #[cfg(target_os = "macos")]
+        {
+            let usb = crate::volumes::watch()?;
+            let sender = sender.clone();
+            std::thread::Builder::new()
+                .name("usb volumes".into())
+                .spawn(move || {
+                    for change in usb {
+                        if sender.send(change).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "automatic USB volume detection requires macOS",
+        ));
+    }
+    if lan.enabled() {
+        crate::lan::watch(lan, sender)?;
+    }
+    Ok(Some(changes))
+}
+
+type Lan = crate::lan::Options;
+
 /// Serve exports to a deck in the emulator, through the relay on this UDP port.
-pub fn serve(paths: &[(&Path, Option<&str>)], ports: &[u16]) -> io::Result<()> {
-    let exports = open_exports(paths, false)?;
+pub fn serve(paths: &[(&Path, Option<&str>)], ports: &[u16], lan: Lan) -> io::Result<()> {
+    let exports = open_exports(paths, lan.enabled())?;
+    let changes = volume_changes(false, lan)?;
     let sockets = ports
         .iter()
         .copied()
         .map(listen)
         .collect::<io::Result<Vec<_>>>()?;
-    let drives = Arc::new(Mutex::new(Drives::new(exports, None)));
+    let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
     let peers = Arc::new(Peers::default());
     let (done, results) = std::sync::mpsc::channel();
     for socket in sockets {
@@ -1048,22 +1162,33 @@ pub fn fixture(port: u16) -> io::Result<()> {
     })
 }
 
-/// Serve the same exports to every deck plugged into this computer's USB.
-pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<()> {
-    let exports = open_exports(paths, auto_usb)?;
-    let changes = if auto_usb {
-        #[cfg(target_os = "macos")]
-        {
-            Some(crate::volumes::watch()?)
+/// Debug aid: write the volume a folder is served as to a sparse image file,
+/// so a host FAT driver can check it. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn dump_volume(folder: &Path, out: &Path) -> io::Result<()> {
+    let export = Export::open(folder, None)?;
+    let file = File::create(out)?;
+    file.set_len(export.sectors * SECTOR)?;
+    let mut buf = vec![0; 2048 * SECTOR as usize];
+    let mut sector = 0;
+    while sector < export.sectors {
+        let count = (export.sectors - sector).min(2048);
+        let chunk = &mut buf[..(count * SECTOR) as usize];
+        export.read(sector, chunk, None)?;
+        for (i, part) in chunk.chunks(SECTOR as usize).enumerate() {
+            if part.iter().any(|&b| b != 0) {
+                file.write_all_at(part, (sector + i as u64) * SECTOR)?;
+            }
         }
-        #[cfg(not(target_os = "macos"))]
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "automatic USB volume detection requires macOS",
-        ));
-    } else {
-        None
-    };
+        sector += count;
+    }
+    Ok(())
+}
+
+/// Serve the same exports to every deck plugged into this computer's USB.
+pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool, lan: Lan) -> io::Result<()> {
+    let exports = open_exports(paths, auto_usb || lan.enabled())?;
+    let changes = volume_changes(auto_usb, lan)?;
     let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
     let library = Arc::clone(&drives);
     let peers = Peers::default();

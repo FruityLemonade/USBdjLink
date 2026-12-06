@@ -5,9 +5,23 @@ edition = "2021"
 publish = false
 license = "GPL-2.0-or-later"
 
+[features]
+default = ["lan"]
+# Media in Pro DJ Link players on the LAN. prolink is GPL-3.0-only, so a bridge
+# built with this feature is distributed under GPL-3.0; build with
+# --no-default-features for a GPL-2.0-or-later bridge without it.
+lan = ["dep:prolink", "dep:prolink-rekordbox", "dep:tokio"]
+
 [dependencies]
 nusb = "0.2.9"
+prolink = { git = "https://github.com/usr-ein/prolink", rev = "ae895adc0a97fe2c791ed3bec0d5bcfd446b3fed", optional = true }
+prolink-rekordbox = { git = "https://github.com/usr-ein/prolink", rev = "ae895adc0a97fe2c791ed3bec0d5bcfd446b3fed", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8.7"
 libc = "0.2"
+
+[[example]]
+name = "nfs_peer"
+required-features = ["lan"]
