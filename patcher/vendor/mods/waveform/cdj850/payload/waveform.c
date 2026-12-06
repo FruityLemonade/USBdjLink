@@ -33,6 +33,8 @@
  */
 #include "c850_ui.h"
 
+int usbb_phase_active(void) __attribute__((weak));
+
 #define WF_COLS              100
 #define WF_THIRD_COLUMN      (WF_COLS / 3)
 #define WF_CENTER_COLUMN     (WF_COLS / 2)
@@ -307,6 +309,10 @@ static void wf_mark_beats(volatile u8 *frame, s32 base, s32 step)
  * and place the active cue point at its zoomed waveform column instead. */
 void waveform_cue_column(void)
 {
+    if (usbb_phase_active && usbb_phase_active()) {
+        C850_U8(0x0C9D0AEFu) = 0u;
+        return;
+    }
     C850_FN(0x0C0642CC, void, (void))();
     if (waveform_on && !c850_ui_flag(C850_UI_FLAG_WAVEFORM_OFF) &&
         wf_was_zoomed && waveform_zoom < WF_ZOOM_OVERVIEW &&
@@ -384,6 +390,8 @@ u32 waveform_tx_waveform(void)
     u8 st;
     u32 last;
 
+    if (usbb_phase_active && usbb_phase_active())
+        return 0u;
     if (!waveform_on || c850_ui_flag(C850_UI_FLAG_WAVEFORM_OFF) ||
         !wf_was_zoomed || waveform_zoom >= WF_ZOOM_OVERVIEW) {
         return C850_FN(0x0C0662AE, u32, (void))();

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Rewrite an existing 8.3 file on a FAT16 or FAT32 volume.
+//! Rewrite an existing file on a FAT16 or FAT32 volume.
 //!
-//! The bridge uses this only for image exports: it follows the ANLZ path with
-//! 8.3 components, keeps every other file untouched, and refuses FAT12.
+//! The bridge uses this only for image exports: it rewrites a track's ANLZ file
+//! and writes `export.pdb` pages in place, keeps every other file untouched, and
+//! refuses FAT12. Paths match 8.3 or VFAT long names.
 
 use std::fs::File;
 use std::io;
@@ -69,6 +70,18 @@ struct Entry {
     first: u32,
     size: u32,
     dir: bool,
+}
+
+/// An open file whose clusters are written in place.
+pub(crate) struct FatFile {
+    entry: Entry,
+    chain: Vec<u32>,
+}
+
+impl FatFile {
+    pub(crate) fn len(&self) -> u64 {
+        u64::from(self.entry.size)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -211,10 +224,7 @@ impl<D: BlockDevice> Volume<D> {
                 self.set_fat(*old_chain.last().unwrap(), allocated[0])?;
             }
             for (i, cluster) in allocated.iter().enumerate() {
-                let next = allocated
-                    .get(i + 1)
-                    .copied()
-                    .unwrap_or_else(|| self.eoc());
+                let next = allocated.get(i + 1).copied().unwrap_or_else(|| self.eoc());
                 self.set_fat(*cluster, next)?;
             }
             let mut chain = old_chain;
@@ -232,7 +242,11 @@ impl<D: BlockDevice> Volume<D> {
             }
             self.write_data(keep, data)?;
         }
-        self.update_fsinfo(allocated.len() as u32, freed.len() as u32, allocated.first().copied())?;
+        self.update_fsinfo(
+            allocated.len() as u32,
+            freed.len() as u32,
+            allocated.first().copied(),
+        )?;
         self.dev.sync()
     }
 
@@ -244,8 +258,7 @@ impl<D: BlockDevice> Volume<D> {
             Dir::Root
         };
         for (index, part) in parts.iter().enumerate() {
-            let name = short_name(part)?;
-            let entry = self.find_in(dir, &name)?;
+            let entry = self.find_in(dir, part)?;
             if index + 1 == parts.len() {
                 return Ok(entry);
             }
@@ -257,15 +270,18 @@ impl<D: BlockDevice> Volume<D> {
         Err(invalid("empty path"))
     }
 
-    fn find_in(&self, dir: Dir, name: &[u8; 11]) -> io::Result<Entry> {
+    fn find_in(&self, dir: Dir, part: &str) -> io::Result<Entry> {
+        let short = short_name(part).ok();
         match dir {
             Dir::Root => self
-                .scan(self.root_start, self.root_entries as usize, name)?
+                .scan(self.root_start, self.root_entries as usize, short, part)?
                 .ok_or_else(|| invalid("file not found")),
             Dir::Cluster(first) => {
                 for cluster in self.chain(first)? {
                     let count = self.cluster_size as usize / 32;
-                    if let Some(entry) = self.scan(self.cluster_offset(cluster), count, name)? {
+                    if let Some(entry) =
+                        self.scan(self.cluster_offset(cluster), count, short, part)?
+                    {
                         return Ok(entry);
                     }
                 }
@@ -274,7 +290,15 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    fn scan(&self, start: u64, count: usize, name: &[u8; 11]) -> io::Result<Option<Entry>> {
+    /// Match an entry by its 8.3 name or by its VFAT long name.
+    fn scan(
+        &self,
+        start: u64,
+        count: usize,
+        short: Option<[u8; 11]>,
+        long: &str,
+    ) -> io::Result<Option<Entry>> {
+        let mut lfn: Vec<u16> = Vec::new();
         for index in 0..count {
             let offset = start + index as u64 * 32;
             let mut raw = [0; 32];
@@ -282,10 +306,34 @@ impl<D: BlockDevice> Volume<D> {
             if raw[0] == 0 {
                 break;
             }
-            if raw[0] == 0xe5 || raw[11] == 0x0f || raw[11] & 0x08 != 0 || raw[0] == b'.' {
+            if raw[0] == 0xe5 {
+                lfn.clear();
                 continue;
             }
-            if raw[..11].eq_ignore_ascii_case(name) {
+            if raw[11] == 0x0f {
+                if raw[0] & 0x40 != 0 {
+                    lfn.clear();
+                }
+                let mut piece = Vec::with_capacity(13);
+                for at in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30] {
+                    piece.push(le16(&raw, at));
+                }
+                piece.extend_from_slice(&lfn);
+                lfn = piece;
+                continue;
+            }
+            let long_name = lfn
+                .iter()
+                .copied()
+                .take_while(|&unit| unit != 0 && unit != 0xffff)
+                .collect::<Vec<_>>();
+            lfn.clear();
+            if raw[11] & 0x08 != 0 || raw[0] == b'.' {
+                continue;
+            }
+            let long_match = !long_name.is_empty()
+                && String::from_utf16_lossy(&long_name).eq_ignore_ascii_case(long);
+            if long_match || short.is_some_and(|name| raw[..11].eq_ignore_ascii_case(&name)) {
                 let first = if self.fat32 {
                     u32::from(le16(&raw, 26)) | (u32::from(le16(&raw, 20)) << 16)
                 } else {
@@ -300,6 +348,100 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(None)
+    }
+
+    /// Open the rekordbox database for in-place page writes.
+    pub(crate) fn open_pdb(&self, path: &str) -> io::Result<FatFile> {
+        if !is_pdb(path) {
+            return Err(invalid("refusing to write a file other than export.pdb"));
+        }
+        let entry = self.find(path)?;
+        if entry.dir {
+            return Err(invalid("not a file"));
+        }
+        let chain = self.chain(entry.first)?;
+        if (chain.len() as u64) * self.cluster_size < u64::from(entry.size) {
+            return Err(invalid("file chain is shorter than its size"));
+        }
+        Ok(FatFile { entry, chain })
+    }
+
+    fn file_span(&self, file: &FatFile, offset: u64, len: usize) -> io::Result<Vec<(u64, usize)>> {
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= u64::from(file.entry.size))
+            .ok_or_else(|| invalid("access outside the file"))?;
+        let mut spans = Vec::new();
+        let mut at = offset;
+        while at < end {
+            let cluster = file.chain[(at / self.cluster_size) as usize];
+            let within = at % self.cluster_size;
+            let take = (self.cluster_size - within).min(end - at);
+            spans.push((self.cluster_offset(cluster) + within, take as usize));
+            at += take;
+        }
+        Ok(spans)
+    }
+
+    pub(crate) fn read_file_at(&self, file: &FatFile, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut done = 0;
+        for (at, take) in self.file_span(file, offset, buf.len())? {
+            self.dev.read_at(at, &mut buf[done..done + take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Write inside the file's current size, in its existing clusters.
+    pub(crate) fn write_file_at(&self, file: &FatFile, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut done = 0;
+        for (at, take) in self.file_span(file, offset, data.len())? {
+            self.dev.write_at(at, &data[done..done + take])?;
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Grow the file with zeroed clusters. Existing clusters never move.
+    pub(crate) fn extend_file(&self, file: &mut FatFile, len: u64) -> io::Result<()> {
+        let size = u64::from(file.entry.size);
+        if len <= size {
+            return Ok(());
+        }
+        let len32 = u32::try_from(len).map_err(|_| invalid("file too large"))?;
+        let need = len.div_ceil(self.cluster_size) as usize;
+        let allocated = self.allocate(need.saturating_sub(file.chain.len()))?;
+        let zero = vec![0; self.cluster_size as usize];
+        for cluster in &allocated {
+            self.dev.write_at(self.cluster_offset(*cluster), &zero)?;
+        }
+        for (i, cluster) in allocated.iter().enumerate() {
+            let next = allocated.get(i + 1).copied().unwrap_or_else(|| self.eoc());
+            self.set_fat(*cluster, next)?;
+        }
+        // Zero the slack between the old end and the old last cluster's end.
+        let slack_end = (file.chain.len() as u64 * self.cluster_size).min(len);
+        if slack_end > size {
+            let cluster = file.chain[(size / self.cluster_size) as usize];
+            let within = size % self.cluster_size;
+            self.dev.write_at(
+                self.cluster_offset(cluster) + within,
+                &zero[..(slack_end - size) as usize],
+            )?;
+        }
+        if let (Some(&last), Some(&first)) = (file.chain.last(), allocated.first()) {
+            self.set_fat(last, first)?;
+        }
+        file.chain.extend_from_slice(&allocated);
+        self.set_entry(file.entry, file.chain[0], len32)?;
+        file.entry.size = len32;
+        file.entry.first = file.chain[0];
+        self.update_fsinfo(allocated.len() as u32, 0, allocated.first().copied())?;
+        Ok(())
+    }
+
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        self.dev.sync()
     }
 
     fn chain(&self, first: u32) -> io::Result<Vec<u32>> {
@@ -384,10 +526,8 @@ impl<D: BlockDevice> Volume<D> {
                 break;
             }
             let take = (data.len() - offset).min(self.cluster_size as usize);
-            self.dev.write_at(
-                self.cluster_offset(*cluster),
-                &data[offset..offset + take],
-            )?;
+            self.dev
+                .write_at(self.cluster_offset(*cluster), &data[offset..offset + take])?;
             offset += take;
         }
         Ok(())
@@ -485,6 +625,12 @@ fn is_anlz(path: &str) -> bool {
         .unwrap_or("")
         .to_ascii_uppercase();
     name.starts_with("ANLZ") && name.ends_with(".DAT")
+}
+
+fn is_pdb(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("export.pdb"))
 }
 
 fn short_name(part: &str) -> io::Result<[u8; 11]> {
@@ -665,24 +811,36 @@ pub(crate) mod tests {
         }
         let clusters = contents.len().div_ceil(512).max(1);
         for index in 0..clusters {
-            let next = if index + 1 == clusters { 0xffff } else { (6 + index + 1) as u16 };
+            let next = if index + 1 == clusters {
+                0xffff
+            } else {
+                (6 + index + 1) as u16
+            };
             fat_set(&mut data, 6 + index, next);
         }
         entry(&mut data, root, &name("PIONEER"), 0x10, 2, 0);
         entry(&mut data, root + 32, &name("OTHER   TXT"), 0x20, 9, 10);
-        let dir = |data: &mut [u8], cluster: usize, parent: u32, child: &str, child_cluster: u32| {
-            let base = data_start + (cluster - 2) * 512;
-            entry(data, base, &name("."), 0x10, cluster as u32, 0);
-            entry(data, base + 32, &name(".."), 0x10, parent, 0);
-            entry(data, base + 64, &name(child), 0x10, child_cluster, 0);
-        };
+        let dir =
+            |data: &mut [u8], cluster: usize, parent: u32, child: &str, child_cluster: u32| {
+                let base = data_start + (cluster - 2) * 512;
+                entry(data, base, &name("."), 0x10, cluster as u32, 0);
+                entry(data, base + 32, &name(".."), 0x10, parent, 0);
+                entry(data, base + 64, &name(child), 0x10, child_cluster, 0);
+            };
         dir(&mut data, 2, 0, "USBANLZ", 3);
         dir(&mut data, 3, 2, "P07A", 4);
         dir(&mut data, 4, 3, "0001E2B4", 5);
         let key = data_start + (5 - 2) * 512;
         entry(&mut data, key, &name("."), 0x10, 5, 0);
         entry(&mut data, key + 32, &name(".."), 0x10, 4, 0);
-        entry(&mut data, key + 64, &name("ANLZ0000DAT"), 0x20, 6, contents.len() as u32);
+        entry(
+            &mut data,
+            key + 64,
+            &name("ANLZ0000DAT"),
+            0x20,
+            6,
+            contents.len() as u32,
+        );
         let file = data_start + (6 - 2) * 512;
         data[file..file + contents.len()].copy_from_slice(contents);
         let other = data_start + (9 - 2) * 512;
@@ -714,12 +872,13 @@ pub(crate) mod tests {
         entry(&mut data, root + 32, &name(".."), 0x10, 2, 0);
         entry(&mut data, root + 64, &name("PIONEER"), 0x10, 3, 0);
         entry(&mut data, root + 96, &name("OTHER   TXT"), 0x20, 10, 10);
-        let dir = |data: &mut [u8], cluster: usize, parent: u32, child: &str, child_cluster: u32| {
-            let base = data_start + (cluster - 2) * 512;
-            entry(data, base, &name("."), 0x10, cluster as u32, 0);
-            entry(data, base + 32, &name(".."), 0x10, parent, 0);
-            entry(data, base + 64, &name(child), 0x10, child_cluster, 0);
-        };
+        let dir =
+            |data: &mut [u8], cluster: usize, parent: u32, child: &str, child_cluster: u32| {
+                let base = data_start + (cluster - 2) * 512;
+                entry(data, base, &name("."), 0x10, cluster as u32, 0);
+                entry(data, base + 32, &name(".."), 0x10, parent, 0);
+                entry(data, base + 64, &name(child), 0x10, child_cluster, 0);
+            };
         dir(&mut data, 3, 2, "USBANLZ", 4);
         dir(&mut data, 4, 3, "P07A", 5);
         dir(&mut data, 5, 4, "0001E2B4", 6);
@@ -732,6 +891,75 @@ pub(crate) mod tests {
         let other = data_start + (10 - 2) * 512;
         data[other..other + 10].copy_from_slice(b"0123456789");
         MemDevice::new(data)
+    }
+
+    /// Add `PIONEER/rekordbox/export.pdb` (a VFAT long directory name) with
+    /// 1000 bytes in clusters 11 and 12.
+    fn image_with_pdb() -> MemDevice {
+        let mut data = image_with_file(&[0x5a; 100]);
+        let fat = 512;
+        let data_start = (1 + 2 * 32) * 512 + 512;
+        for (cluster, value) in [(10, 0xffff), (11, 12), (12, 0xffff)] {
+            le16_set(&mut data, fat + cluster * 2, value);
+        }
+        let pioneer = data_start;
+        let lfn = &mut data[pioneer + 96..pioneer + 128];
+        lfn[0] = 0x41;
+        lfn[11] = 0x0f;
+        let units: Vec<u16> = "rekordbox".encode_utf16().chain([0]).chain([0xffff; 3]).collect();
+        for (unit, at) in units.iter().zip([1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]) {
+            le16_set(lfn, at, *unit);
+        }
+        entry(&mut data, pioneer + 128, &name("REKORD~1"), 0x10, 10, 0);
+        let dir = data_start + (10 - 2) * 512;
+        entry(&mut data, dir, &name("."), 0x10, 10, 0);
+        entry(&mut data, dir + 32, &name(".."), 0x10, 2, 0);
+        entry(&mut data, dir + 64, &name("EXPORT  PDB"), 0x20, 11, 1000);
+        let file = data_start + (11 - 2) * 512;
+        for (i, byte) in data[file..file + 1000].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        MemDevice::new(data)
+    }
+
+    #[test]
+    fn writes_export_pdb_in_place_through_a_long_name() {
+        let volume = Volume::new(image_with_pdb()).unwrap();
+        assert!(volume.open_pdb("PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT").is_err());
+        assert!(volume.open_pdb("PIONEER/rekordbax/export.pdb").is_err());
+        let mut file = volume.open_pdb("PIONEER/rekordbox/export.pdb").unwrap();
+        assert_eq!(file.len(), 1000);
+        let mut buf = [0; 20];
+        volume.read_file_at(&file, 500, &mut buf).unwrap();
+        assert_eq!(buf.to_vec(), (500..520).map(|i| i as u8).collect::<Vec<_>>());
+
+        // A write across the cluster boundary stays in the same clusters.
+        volume.write_file_at(&file, 505, &[0xee; 10]).unwrap();
+        assert!(volume.write_file_at(&file, 995, &[0; 10]).is_err());
+        let before = volume.dev.snapshot();
+        let mut again = volume.open_pdb("PIONEER/.././rekordbox/export.pdb");
+        assert!(again.is_err());
+        again = volume.open_pdb("PIONEER/REKORD~1/EXPORT.PDB");
+        assert_eq!(again.unwrap().len(), 1000);
+
+        volume.extend_file(&mut file, 2000).unwrap();
+        assert_eq!(file.len(), 2000);
+        let after = volume.dev.snapshot();
+        let data_start = (1 + 2 * 32) * 512 + 512;
+        // The original clusters keep their bytes; only the tail is new.
+        assert_eq!(
+            before[data_start + 9 * 512..data_start + 11 * 512],
+            after[data_start + 9 * 512..data_start + 11 * 512]
+        );
+        let mut tail = [0xff; 1000];
+        volume.read_file_at(&file, 1000, &mut tail).unwrap();
+        assert!(tail.iter().all(|&byte| byte == 0));
+        let mut edited = [0; 10];
+        volume.read_file_at(&file, 505, &mut edited).unwrap();
+        assert_eq!(edited, [0xee; 10]);
+        assert_eq!(volume.read_file("OTHER.TXT").unwrap(), b"0123456789");
+        let reopened = volume.open_pdb("PIONEER/rekordbox/export.pdb").unwrap();
+        assert_eq!(reopened.len(), 2000);
     }
 
     #[test]
@@ -818,7 +1046,9 @@ pub(crate) mod tests {
         let volume = Volume::new(device).unwrap();
         let before = volume.dev.snapshot();
         assert!(volume.write_file("PIONEER/../ANLZ0000.DAT", b"x").is_err());
-        assert!(volume.write_file("PIONEER/USBANLZ/P07A/0001E2B4/OTHER.TXT", b"x").is_err());
+        assert!(volume
+            .write_file("PIONEER/USBANLZ/P07A/0001E2B4/OTHER.TXT", b"x")
+            .is_err());
         assert_eq!(volume.dev.snapshot(), before);
     }
 

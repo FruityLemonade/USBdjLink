@@ -98,8 +98,9 @@ impl Decks {
         }
         let candidate = self.follower.and_then(|id| {
             let deck = self.decks.get(&id)?;
-            let wanted = BEAT_SYNC | FOLLOWING;
-            (deck.flags & wanted == wanted && deck.requested(now)).then_some((id, deck))
+            // A jog nudge clears Beat Sync while the deck still follows the
+            // master's tempo. It remains eligible to take over.
+            (deck.flags & FOLLOWING != 0 && deck.requested(now)).then_some((id, deck))
         });
         if let Some((id, deck)) = candidate {
             if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
@@ -107,7 +108,7 @@ impl Decks {
                 self.set_master(Some((id, track)));
             }
             // A follower's playing report can lag just behind a start. Keep
-            // the handoff pending while it still requests Beat Sync.
+            // the handoff pending while it still requests sync.
         } else {
             self.set_master(None);
         }
@@ -339,9 +340,9 @@ mod tests {
     }
 
     #[test]
-    fn playing_beat_follower_takes_the_master_role_on_stop_or_track_change() {
+    fn playing_follower_takes_the_master_role_in_both_sync_modes() {
         let now = Instant::now();
-        for track_change in [false, true] {
+        for (track_change, jogged) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut decks = Decks::default();
             for id in [1, 2] {
                 decks.decks.insert(
@@ -368,6 +369,14 @@ mod tests {
                 decks.reference(1, now, BEAT_CONTROL_BYTES),
                 (2, MASTER | 3000, true)
             );
+
+            if jogged {
+                decks.decks.get_mut(&2).unwrap().flags &= !BEAT_SYNC;
+                assert_eq!(
+                    decks.reference(2, now, BEAT_CONTROL_BYTES),
+                    (1, GRANTED | 3000, true)
+                );
+            }
 
             let old = decks.decks.get_mut(&1).unwrap();
             old.sample = None;
@@ -398,6 +407,65 @@ mod tests {
             );
             assert_eq!(decks.master, Some((2, 12)));
             assert_eq!(decks.follower, None);
+
+            decks.decks.get_mut(&1).unwrap().flags = PLAYING;
+            assert_eq!(
+                decks.reference(1, now, BEAT_CONTROL_BYTES),
+                (2, 3000, false)
+            );
+            assert_eq!(decks.master, Some((2, 12)));
+        }
+    }
+
+    #[test]
+    fn tempo_sync_follower_takes_over_at_track_end_or_detach() {
+        #[derive(Clone, Copy, Debug)]
+        enum Exit {
+            TrackEnd,
+            Detach,
+        }
+        let now = Instant::now();
+        for exit in [Exit::TrackEnd, Exit::Detach] {
+            let mut decks = Decks::default();
+            for id in [1, 2] {
+                decks.decks.insert(
+                    id,
+                    Deck {
+                        sample: Some(Sample {
+                            at: now,
+                            phase: id as u16,
+                            period_ms: 500,
+                            bpm100: 12000,
+                        }),
+                        seen: now,
+                        flags: PLAYING,
+                        track: Some(12),
+                    },
+                );
+            }
+            decks.decks.get_mut(&2).unwrap().flags |= REQUESTED | BEAT_SYNC | FOLLOWING;
+            decks.reference(2, now, BEAT_CONTROL_BYTES);
+            assert_eq!(decks.master, Some((1, 12)));
+            // A jog nudge leaves the follower in Tempo Sync.
+            decks.decks.get_mut(&2).unwrap().flags &= !BEAT_SYNC;
+
+            let at = match exit {
+                Exit::TrackEnd => {
+                    // A finished track clears PLAYING but keeps the same track.
+                    let old = decks.decks.get_mut(&1).unwrap();
+                    old.flags = 0;
+                    old.sample = None;
+                    now
+                }
+                Exit::Detach => {
+                    decks.forget(1);
+                    now
+                }
+            };
+            let (_, index, _) = decks.reference(2, at, BEAT_CONTROL_BYTES);
+            assert_eq!(index, MASTER, "{exit:?}");
+            assert_eq!(decks.master, Some((2, 12)), "{exit:?}");
+            assert_eq!(decks.follower, None, "{exit:?}");
         }
     }
 }

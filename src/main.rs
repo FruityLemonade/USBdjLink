@@ -4,6 +4,7 @@ mod fat;
 mod link;
 mod metadata;
 mod nbd;
+mod pdb;
 mod phase;
 mod usb;
 mod usbb;

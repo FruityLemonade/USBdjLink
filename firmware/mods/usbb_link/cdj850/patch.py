@@ -152,4 +152,23 @@ MODS = {
                       index=3, literal=True),
         old=0x0C0BD260, routine='payload:usbb_remove_legacy_cue',
     ),
+    'usbb_record_history': PoolRedirect(
+        what='USBdjLink: share each History entry with the bridge',
+        target='main', fw_versions=('1.13',),
+        # DB message 0x3001 inserts a play into djdbSongHistory through pool
+        # 0x0C0534F0 (r4 History playlist, r5 track ID, r6 medium), read nowhere else.
+        anchor=Anchor(sig=[0x5591, 0x60E3, 0x04DE, 0xD26B, 0x420B, 0x66B3],
+                      index=3, literal=True),
+        old=0x0C085618, routine='payload:usbb_record_history',
+    ),
+    'usbb_prepare_toggle': PoolRedirect(
+        what='USBdjLink: share Tag List adds and removals with the bridge',
+        target='main', fw_versions=('1.13',),
+        # DB message 0x3002 adds or removes one Tag List track through pool
+        # 0x0C053774 (r4 DB, r5 0x0008MM01 for medium MM, r6 track, r7 add),
+        # read nowhere else.
+        anchor=Anchor(sig=[0x57E2, 0x64C3, 0x56E1, 0xDE73, 0x4E0B, 0x6513],
+                      index=3, literal=True),
+        old=0x0C083C92, routine='payload:usbb_prepare_toggle',
+    ),
 }

@@ -7,7 +7,8 @@
 //! driver then sends one NBD request at a time on bulk IN, a 28-byte packet followed
 //! by a write's data, and the app sends the NBD simple reply, with a read's data, to
 //! bulk OUT. Ordinary writes go to an in-memory overlay. The shared memory-cue
-//! ANLZ write is the exception: the bridge rewrites that one section on the source.
+//! ANLZ write and the set's History rows in `export.pdb` are the exceptions: the
+//! bridge writes those on the source.
 //!
 //! Two transports carry it: the emulator's UDP relay, and a real USB cable (nusb).
 use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use crate::anlz;
 use crate::fat::{self, FileDevice};
-use crate::metadata::{self, Metadata};
+use crate::metadata::{self, Metadata, RECORD_HISTORY, TAG_ADD, TAG_REMOVE};
+use crate::pdb::{self, PdbFile};
 use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
 use crate::usbb::{listen, Relay};
@@ -79,14 +81,13 @@ enum Backing {
 
 impl Export {
     fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
-        let (file, writable) =
-            match OpenOptions::new().read(true).write(true).open(path) {
-                Ok(file) => (file, true),
-                Err(error) => match File::open(path) {
-                    Ok(file) => (file, false),
-                    Err(_) => return Err(error),
-                },
-            };
+        let (file, writable) = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => (file, true),
+            Err(error) => match File::open(path) {
+                Ok(file) => (file, false),
+                Err(_) => return Err(error),
+            },
+        };
         let len = file.metadata()?.len();
         let mut sector0 = [0; SECTOR as usize];
         file.read_exact_at(&mut sector0, 0)?;
@@ -112,9 +113,11 @@ impl Export {
             path.display()
         );
         if !writable {
-            eprintln!("Serving {name}: source is read-only; cue edits stay in bridge memory");
+            eprintln!(
+                "Serving {name}: source is read-only; cue edits and History stay in bridge memory"
+            );
         }
-        Ok(Self {
+        let export = Self {
             name,
             backing: Backing::Image {
                 file,
@@ -124,7 +127,11 @@ impl Export {
             base,
             sectors: (len - base) / SECTOR,
             metadata: Mutex::default(),
-        })
+        };
+        if writable {
+            export.reserve_history();
+        }
+        Ok(export)
     }
 
     #[cfg(target_os = "macos")]
@@ -141,13 +148,101 @@ impl Export {
             ));
         }
         let path = volume.path.clone();
-        Ok(Self {
+        let export = Self {
             name,
             backing: Backing::Usb { volume, path },
             base: 0,
             sectors: size / SECTOR,
             metadata: Mutex::default(),
-        })
+        };
+        export.reserve_history();
+        Ok(export)
+    }
+
+    /// Run `edit` on the export's rekordbox database, written in place.
+    fn with_pdb<T>(&self, edit: impl FnOnce(&mut dyn PdbFile) -> io::Result<T>) -> io::Result<T> {
+        match &self.backing {
+            Backing::Image {
+                path: image,
+                writable: true,
+                ..
+            } => {
+                let file = OpenOptions::new().read(true).write(true).open(image)?;
+                let device = FileDevice::new(file, self.base, self.sectors * SECTOR)?;
+                let volume = fat::Volume::new(device)?;
+                let mut error = None;
+                for path in PDB_PATHS {
+                    match volume.open_pdb(path) {
+                        Ok(file) => return edit(&mut ImagePdb { volume, file }),
+                        Err(e) => error = Some(e),
+                    }
+                }
+                Err(error.unwrap())
+            }
+            Backing::Image {
+                writable: false, ..
+            } => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "source is read-only",
+            )),
+            #[cfg(target_os = "macos")]
+            Backing::Usb { volume, path } => {
+                volume.check()?;
+                let mut error = None;
+                for relative in PDB_PATHS {
+                    // Never create or truncate: pages are written in place.
+                    match OpenOptions::new().read(true).write(true).open(path.join(relative)) {
+                        Ok(mut file) => return edit(&mut file),
+                        Err(e) => error = Some(e),
+                    }
+                }
+                Err(error.unwrap())
+            }
+        }
+    }
+
+    /// Grow `export.pdb` before any deck mounts it, so History pages already
+    /// lie inside the file and later writes never move a FAT cluster.
+    fn reserve_history(&self) {
+        match self.with_pdb(|file| pdb::reserve(file)) {
+            Ok(true) => println!("{}: reserved export.pdb pages for the set's History", self.name),
+            Ok(false) => {}
+            Err(error) => eprintln!("{}: History will not be saved: {error}", self.name),
+        }
+    }
+
+    /// Append the plays not yet saved to this bridge run's History playlist.
+    pub(crate) fn save_history(&self, metadata: &mut Metadata, player: &str) {
+        if metadata.history_saved >= metadata.history.len() {
+            return;
+        }
+        let pending = metadata.history[metadata.history_saved..].to_vec();
+        let mut session = metadata.history_session.clone();
+        match self.with_pdb(|file| pdb::append_history(file, &mut session, &pending)) {
+            Ok(()) => {
+                metadata.history_saved = metadata.history.len();
+                metadata.history_reported = false;
+                if let Some((_, playlist)) = &session.playlist {
+                    println!(
+                        "{}: {playlist} entry {} is track {} from {player}",
+                        self.name,
+                        session.entries,
+                        pending.last().unwrap()
+                    );
+                }
+                metadata.history_session = session;
+            }
+            Err(error) => {
+                if !metadata.history_reported {
+                    eprintln!(
+                        "{}: cannot save History to export.pdb: {error}; \
+                         the set's History stays in bridge memory",
+                        self.name
+                    );
+                    metadata.history_reported = true;
+                }
+            }
+        }
     }
 
     fn read(&self, sector: u64, buf: &mut [u8], overlay: Option<&Overlay>) -> io::Result<()> {
@@ -206,7 +301,9 @@ impl Export {
                 }
                 Ok(())
             }
-            Backing::Image { writable: false, .. } => Err(io::Error::new(
+            Backing::Image {
+                writable: false, ..
+            } => Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "source is read-only",
             )),
@@ -241,6 +338,49 @@ impl Export {
                 }
             }
         }
+    }
+}
+
+const PDB_PATHS: [&str; 2] = ["PIONEER/rekordbox/export.pdb", ".PIONEER/rekordbox/export.pdb"];
+
+struct ImagePdb {
+    volume: fat::Volume<FileDevice>,
+    file: fat::FatFile,
+}
+
+impl PdbFile for ImagePdb {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.volume.read_file_at(&self.file, offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.volume.write_file_at(&self.file, offset, data)
+    }
+    fn extend(&mut self, len: u64) -> io::Result<()> {
+        self.volume.extend_file(&mut self.file, len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.volume.sync()
+    }
+}
+
+impl PdbFile for File {
+    fn len(&self) -> u64 {
+        self.metadata().map_or(0, |metadata| metadata.len())
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.write_all_at(data, offset)
+    }
+    fn extend(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
     }
 }
 
@@ -715,9 +855,20 @@ fn serve_request(
         let path = metadata::path(data);
         let mut metadata = export.metadata.lock().unwrap();
         export.flush_pending(&mut metadata, name);
-        let (response, applied) =
-            metadata.exchange(cursor, data, &mut player.last_metadata_edit);
-        if let Some(applied) = applied {
+        let (response, applied) = metadata.exchange(cursor, data, &mut player.last_metadata_edit);
+        if applied.is_some_and(|applied| applied.operation == RECORD_HISTORY) {
+            export.save_history(&mut metadata, name);
+        } else if let Some(applied) =
+            applied.filter(|applied| matches!(applied.operation, TAG_ADD | TAG_REMOVE))
+        {
+            println!(
+                "{}: Tag List {} track {} from {name} ({} tracks)",
+                export.name,
+                if applied.operation == TAG_ADD { "adds" } else { "removes" },
+                applied.track,
+                metadata.tags.len()
+            );
+        } else if let Some(applied) = applied {
             if player.persist_cap {
                 match path {
                     Some(path) => {
@@ -1395,7 +1546,10 @@ mod tests {
         assert_eq!(&data[..4], b"PMAI");
         assert_eq!(&data[28..32], b"PCOB");
         assert_eq!(u16::from_be_bytes(data[46..48].try_into().unwrap()), 1);
-        assert_eq!(u32::from_be_bytes(data[8..12].try_into().unwrap()), data.len() as u32);
+        assert_eq!(
+            u32::from_be_bytes(data[8..12].try_into().unwrap()),
+            data.len() as u32
+        );
         std::fs::remove_file(path).unwrap();
     }
 

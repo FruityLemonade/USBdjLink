@@ -1375,6 +1375,9 @@ static void link_ui_tick(void)
     if (usbb_link_status == MOUNTED) {
         shared_media_tick();
         u32 now = C850_TICK_MS;
+
+        /* Resolve queued Play before a lost reference can clear sync state. */
+        usbb_quantized_play_tick(host_ready && !lost_host && !want_exit);
         if (now - phase_local_at >= 10u) {
             u32 bpm, clock, peer;
             u32 reference = usbb_tempo_reference(&peer);
@@ -1389,7 +1392,6 @@ static void link_ui_tick(void)
             phase_local_at = now;
             irq_restore(sr);
         }
-        usbb_quantized_play_tick();
         /* A stick pulled during playback can leave the stock UI on its
          * now-empty playback screen. Open Browse once the next mount arrives. */
         if (reopen_browse && C850_USB_MOUNTED) {
@@ -1407,7 +1409,7 @@ static void link_ui_tick(void)
     phase_peer = 0;
     tempo_reference = 0;
     usbb_tempo_tick(0, 0, 0);
-    usbb_quantized_play_tick();
+    usbb_quantized_play_tick(0);
     if (usbb_link_status == OFF)
         return;
     SELECT_KEYS &= ~0x100u;

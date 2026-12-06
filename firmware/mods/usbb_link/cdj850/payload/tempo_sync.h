@@ -20,7 +20,7 @@
 #define USBB_LOADED_TRACK C850_U16(0x0C7F6484) /* USB track number */
 
 void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase);
-void usbb_quantized_play_tick(void);
+void usbb_quantized_play_tick(int source_ready);
 unsigned usbb_tempo_requested(void);
 unsigned usbb_tempo_flags(void);
 u32 usbb_tempo_reference(u32 *peer_phase);

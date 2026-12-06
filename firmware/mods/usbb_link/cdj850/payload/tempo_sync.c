@@ -13,6 +13,18 @@ enum { TEMPO_OFF, TEMPO_ARMED, TEMPO_FOLLOWING, TEMPO_PICKUP };
 #define BEAT_LOCK_WINDOW 64
 #define BEAT_UNLOCK_WINDOW 96
 #define BEAT_LOCK_SAMPLES 30u
+#define BEAT_SNAP_TOLERANCE 2
+/* A step in the beat error larger than this, on either deck, is a jump: a Hot
+ * Cue, a loop wrap or exit, or the offset a scratch or REV left behind. The
+ * follower then keeps its tempo in Tempo Sync rather than bending to chase it.
+ * The step must persist for several player ticks. */
+#define BEAT_JUMP_WINDOW 128
+#define BEAT_JUMP_SAMPLES 5u
+#define PCM_BEHIND_INDEX C850_U16(0x0C7F6460u)
+#define PCM_SEGMENT_SOURCE C850_U32(0x0C7F677Cu)
+#define AUDIO_TRACK_FRAMES C850_U32(0x0C7F650Cu)
+/* Panel RX type 1, bytes 9–10, unpacked by the stock panel handler. */
+#define PANEL_JOG_POSITION C850_U16(0x0CE6C988u)
 /* Play passes through the stock player and DSP startup path. Give it one
  * player tick of lead and let the phase loop remove any residual offset. */
 #define PLAY_LEAD_MS 10u
@@ -22,18 +34,33 @@ volatile u32 usbb_tempo_state;
 volatile s32 usbb_tempo_applied_pitch;
 volatile s32 usbb_beat_bend;
 volatile u32 usbb_beat_locked;
+volatile u32 usbb_beat_snaps;
+volatile s32 usbb_beat_snap_blocks;
 volatile u32 usbb_sync_master;
 volatile u32 usbb_quantized_plays;
 volatile u32 usbb_quantized_play_tick_ms;
 static u32 reference_at;
 static int pickup_side;
 static u8 toggle_pending, beat_pending, link_mounted, beat_enabled;
-static u8 beat_sample_valid;
+static u8 beat_sample_valid, beat_snap_pending;
+/* The beat error before the last gap in samples, in the filter's 1/8 units. */
+static u8 beat_anchor_valid, beat_jump_samples, beat_revision;
+static s32 beat_anchor;
 static u32 beat_good_samples;
 static s32 beat_filtered, nominal_pitch;
+static u16 last_jog_position;
 static u8 play_queued, play_pulse;
 static u16 play_track;
 static u32 play_phase, play_expires, play_frame, play_revision;
+static s32 play_remaining;
+volatile u32 usbb_beat_jumps;
+
+/* Phase moved on purpose (snap, queued start, pause, new master). */
+static void forget_beat_anchor(void)
+{
+    beat_anchor_valid = 0;
+    beat_jump_samples = 0;
+}
 
 unsigned usbb_tempo_requested(void)
 {
@@ -103,15 +130,19 @@ static int play_ready(void)
             (state == C850_STATE_CUED && (audio == 5 || audio == 6)));
 }
 
-static int can_quantize_play(u32 reference, u32 peer)
+static int quantized_play_ready(void)
 {
-    return beat_enabled && usbb_tempo_state == TEMPO_FOLLOWING && peer &&
-           (reference & (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_ROLE)) ==
-               (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_GRANTED) &&
-           play_ready() && c850_ui_quantize();
+    return beat_enabled && usbb_tempo_state == TEMPO_FOLLOWING &&
+           !C850_BPMLOCK_ACTIVE && !C850_BPMLOCK_EDIT && play_ready() && c850_ui_quantize();
 }
 
-static s32 wrap_beat(s32 value, u32 units)
+static int play_clock_valid(u32 reference, u32 peer)
+{
+    return peer && (reference & (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_ROLE)) ==
+                       (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_GRANTED);
+}
+
+static s32 wrap_phase(s32 value, u32 units)
 {
     return (s32)((u32)(value + (s32)(units / 2u)) & (units - 1u)) - (s32)(units / 2u);
 }
@@ -119,17 +150,18 @@ static s32 wrap_beat(s32 value, u32 units)
 static int queue_play(void)
 {
     u32 peer, reference = usbb_tempo_reference(&peer);
-    u32 period, phase, delay;
+    u32 period, local;
 
-    if (!can_quantize_play(reference, peer))
+    if (!quantized_play_ready() || !play_clock_valid(reference, peer))
+        return 0;
+    local = usbb_grid_clock();
+    if (!local)
         return 0;
     period = peer & 0xFFFFu;
-    phase = peer >> 16;
-    play_phase = (phase & ~(PHASE_BEAT - 1u)) + PHASE_BEAT;
-    delay = (play_phase - phase) * period / PHASE_BEAT;
-    if (delay < PLAY_LEAD_MS)
-        play_phase += PHASE_BEAT;
-    play_phase &= PHASE_MASK;
+    play_phase = peer >> 16;
+    play_remaining = (s32)(((local >> 16) - play_phase) & (PHASE_BEAT - 1u));
+    if ((u32)play_remaining * period / PHASE_BEAT < PLAY_LEAD_MS)
+        play_remaining += PHASE_BEAT;
     play_expires = C850_TICK_MS + 2u * period + PHASE_MAX_AGE_MS;
     play_track = USBB_LOADED_TRACK;
     play_frame = C850_PLAY_FRAME;
@@ -138,9 +170,22 @@ static int queue_play(void)
     return 1;
 }
 
-void usbb_quantized_play_tick(void)
+static void start_queued_play(int quantized)
 {
-    u32 reference, peer;
+    play_queued = 0;
+    C850_K0 |= C850_K0_PLAY;
+    play_pulse = 1;
+    beat_snap_pending = 0;
+    forget_beat_anchor();
+    if (quantized) {
+        usbb_quantized_play_tick_ms = C850_TICK_MS;
+        usbb_quantized_plays++;
+    }
+}
+
+void usbb_quantized_play_tick(int source_ready)
+{
+    u32 reference, peer, phase;
     s32 until;
 
     if (play_pulse) {
@@ -149,10 +194,7 @@ void usbb_quantized_play_tick(void)
     }
     if (!play_queued)
         return;
-    reference = usbb_tempo_reference(&peer);
-    if (!can_quantize_play(reference, peer) || toggle_pending || beat_pending ||
-        (s32)(C850_TICK_MS - play_expires) >= 0 ||
-        (reference & TEMPO_REF_REVISION) != play_revision ||
+    if (!source_ready || !quantized_play_ready() || toggle_pending || beat_pending ||
         USBB_LOADED_TRACK != play_track || C850_PLAY_FRAME != play_frame ||
         (C850_K0 & (C850_K0_PLAY | C850_K0_CUE | C850_K0_REV | C850_K0_SEARCH_REV |
                     C850_K0_SEARCH_FWD | C850_K0_TRACK_NEXT | C850_K0_TRACK_PREV)) ||
@@ -160,19 +202,23 @@ void usbb_quantized_play_tick(void)
         play_queued = 0;
         return;
     }
-    /* Follow the selected beat as new clock samples arrive. An estimate made
-     * at the key press can drift if the master bends or its clock stalls. */
-    until = wrap_beat((s32)play_phase - (s32)(peer >> 16), PHASE_MASK + 1u) *
-            (s32)(peer & 0xFFFFu) / (s32)PHASE_BEAT;
-    if (until > (s32)PLAY_LEAD_MS)
+    reference = usbb_tempo_reference(&peer);
+    if (!play_clock_valid(reference, peer) ||
+        (reference & TEMPO_REF_REVISION) != play_revision ||
+        (s32)(C850_TICK_MS - play_expires) >= 0) {
+        /* The original press still applies to this cue. Play it immediately
+         * when its scheduled beat can no longer be trusted. */
+        start_queued_play(0);
         return;
-    play_queued = 0;
-    if (until >= -PLAY_LATE_MS) {
-        C850_K0 |= C850_K0_PLAY;
-        play_pulse = 1;
-        usbb_quantized_play_tick_ms = C850_TICK_MS;
-        usbb_quantized_plays++;
     }
+    /* Track forward progress on the master's bar clock, even across a
+     * wrap, while scheduling the start within a single beat. */
+    phase = peer >> 16;
+    play_remaining -= wrap_phase((s32)phase - (s32)play_phase, PHASE_BAR);
+    play_phase = phase;
+    until = play_remaining * (s32)(peer & 0xFFFFu) / (s32)PHASE_BEAT;
+    if (until <= (s32)PLAY_LEAD_MS)
+        start_queued_play(until >= -PLAY_LATE_MS);
 }
 
 static void sync_keys(const u16 *keys, const u16 *pressed, u16 *owned)
@@ -188,8 +234,11 @@ static void sync_keys(const u16 *keys, const u16 *pressed, u16 *owned)
         if (play_queued) {
             play_queued = 0;
             owned[0] |= C850_K0_PLAY;
-        } else if (beat_enabled && play_ready() && queue_play()) {
-            owned[0] |= C850_K0_PLAY;
+        } else if (beat_enabled && play_ready()) {
+            if (queue_play())
+                owned[0] |= C850_K0_PLAY;
+            else
+                beat_snap_pending = 1;
         }
     }
 }
@@ -202,11 +251,18 @@ static void reset_beat_tracking(void)
     usbb_beat_locked = 0;
 }
 
+static void set_beat_sync(int enabled)
+{
+    beat_enabled = enabled;
+    beat_snap_pending = enabled;
+    play_queued = 0;
+    reset_beat_tracking();
+    forget_beat_anchor();
+}
+
 static void release_pitch(const char *message)
 {
-    play_queued = 0;
-    beat_enabled = 0;
-    reset_beat_tracking();
+    set_beat_sync(0);
     usbb_beat_bend = 0;
     if (usbb_tempo_state == TEMPO_FOLLOWING && C850_PITCH != usbb_tempo_applied_pitch) {
         pickup_side = C850_PITCH < usbb_tempo_applied_pitch ? -1 : 1;
@@ -235,31 +291,94 @@ static s32 clamp(s32 value, s32 low, s32 high)
     return value;
 }
 
-static void apply_beat_bend(u32 local, u32 peer, s32 limit)
+static int snap_ready(void)
+{
+    u32 ptr = C850_PCM_READ_PTR;
+
+    return C850_AUDIO_STATE == 3 && !C850_AUDIO_REVERSE && !C850_SPEED_SUBSTATE &&
+           !C850_AUDIO_LOOP_PLAYING && PCM_SEGMENT_SOURCE == 0xFFFFFFFFu &&
+           ptr >= C850_PCM_RING_BASE &&
+           ptr < C850_PCM_RING_BASE + C850_PCM_RING_SLOTS * C850_PCM_SECTOR_BYTES &&
+           (ptr - C850_PCM_RING_BASE) % C850_PCM_BLOCK_BYTES == 0;
+}
+
+static int snap_to_peer(u32 peer)
+{
+    u32 sr, position;
+    s32 delta, frame_delta, target;
+    int moved = 0;
+
+    sr = c850_irq_save();
+    if (!snap_ready()) {
+        c850_irq_restore(sr);
+        return 0;
+    }
+    position = c850_read_pos();
+    c850_irq_restore(sr);
+
+    if (!usbb_grid_snap_delta(position, (peer >> 16) & (PHASE_BEAT - 1u), &delta))
+        return 0;
+    if (delta >= -BEAT_SNAP_TOLERANCE && delta <= BEAT_SNAP_TOLERANCE)
+        return 1;
+
+    /* Rebase the correction on the live read pointer. The feeder can
+     * advance while the grid is searched, so move both ring fields together. */
+    sr = c850_irq_save();
+    if (snap_ready()) {
+        position = c850_read_pos();
+        target = (s32)position + delta;
+        if (target >= 0 && (u32)target / C850_BLOCKS_PER_FRAME < AUDIO_TRACK_FRAMES) {
+            u32 behind = (C850_RING_READ_INDEX + C850_PCM_RING_SLOTS - PCM_BEHIND_INDEX) %
+                         C850_PCM_RING_SLOTS;
+            frame_delta = target / (s32)C850_BLOCKS_PER_FRAME -
+                          (s32)(position / C850_BLOCKS_PER_FRAME);
+            if (frame_delta >= -(s32)behind)
+                moved = c850_ring_jump((u32)target);
+        }
+    }
+    c850_irq_restore(sr);
+    if (moved) {
+        usbb_beat_snap_blocks = delta;
+        usbb_beat_snaps++;
+    }
+    return moved;
+}
+
+/* Returns 1 when the beat error stepped by more than BEAT_JUMP_WINDOW. */
+static int apply_beat_bend(u32 local, u32 peer, s32 limit)
 {
     s32 bend = usbb_beat_bend;
     s32 wanted = 0;
+    s32 low = limit == 10000 ? -9999 : -limit;
 
     if (beat_enabled && local && peer) {
         s32 delta = (s32)(peer >> 16) - (s32)(local >> 16);
-        s32 measurement = wrap_beat(delta * 8, PHASE_BEAT * 8u);
-        s32 error, magnitude;
+        s32 measurement = wrap_phase(delta * 8, PHASE_BEAT * 8u);
+        s32 error, magnitude, step = 0;
+        int compare = beat_sample_valid || beat_anchor_valid;
 
+        if (compare)
+            step = wrap_phase(measurement - (beat_sample_valid ? beat_filtered : beat_anchor),
+                              PHASE_BEAT * 8u);
+        if (compare && (step > BEAT_JUMP_WINDOW * 8 || step < -BEAT_JUMP_WINDOW * 8)) {
+            /* Hold the correction until the step proves persistent. */
+            if (++beat_jump_samples >= BEAT_JUMP_SAMPLES)
+                return 1;
+            return 0;
+        }
+        beat_jump_samples = 0;
         if (!beat_sample_valid) {
             beat_filtered = measurement;
             beat_sample_valid = 1;
         } else {
-            s32 residual = wrap_beat(measurement - beat_filtered, PHASE_BEAT * 8u);
-            beat_filtered = wrap_beat(beat_filtered + residual / 8, PHASE_BEAT * 8u);
+            beat_filtered = wrap_phase(beat_filtered + step / 8, PHASE_BEAT * 8u);
         }
+        beat_anchor = beat_filtered;
+        beat_anchor_valid = 1;
         error = beat_filtered / 8;
         magnitude = error < 0 ? -error : error;
         if (magnitude > BEAT_DEADBAND)
             wanted = clamp(error * 2, -BEAT_MAX_BEND, BEAT_MAX_BEND);
-        /* Around half a beat either direction works. Keep the direction
-         * already in use when measurement jitter crosses that boundary. */
-        if (magnitude > 440 && bend)
-            wanted = bend < 0 ? -BEAT_MAX_BEND : BEAT_MAX_BEND;
         if (magnitude <= BEAT_LOCK_WINDOW) {
             if (beat_good_samples < BEAT_LOCK_SAMPLES)
                 beat_good_samples++;
@@ -275,12 +394,20 @@ static void apply_beat_bend(u32 local, u32 peer, s32 limit)
     }
 
     bend += clamp(wanted - bend, -BEAT_BEND_STEP, BEAT_BEND_STEP);
-    if (limit) {
-        s32 low = limit == 10000 ? -9999 : -limit;
+    if (limit)
         bend = clamp(bend, low - nominal_pitch, limit - nominal_pitch);
-    }
     usbb_beat_bend = bend;
     usbb_tempo_applied_pitch = nominal_pitch + bend;
+    return 0;
+}
+
+/* Keep following the master's tempo without the phase correction. */
+static void leave_beat_sync(void)
+{
+    set_beat_sync(0);
+    usbb_beat_bend = 0;
+    usbb_tempo_applied_pitch = nominal_pitch;
+    c850_ui_flash("TEMPO SYNC ON");
 }
 
 void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
@@ -288,6 +415,8 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
     u32 now = C850_TICK_MS;
     u32 peer_bpm = reference & TEMPO_REF_BPM_MASK;
     u8 state = C850_PLAYER_STATE;
+    u16 jog_position = PANEL_JOG_POSITION;
+    int jog_moved = jog_position != last_jog_position;
     int toggle = toggle_pending;
     int beat_toggle = beat_pending;
     s32 limit, target;
@@ -295,14 +424,13 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
 
     toggle_pending = 0;
     beat_pending = 0;
+    last_jog_position = jog_position;
     link_mounted = mounted && usb_source();
     if (!usb_source() || C850_BPMLOCK_ACTIVE || C850_BPMLOCK_EDIT) {
         usbb_tempo_state = TEMPO_OFF;
         usbb_sync_master = 0;
-        play_queued = 0;
-        beat_enabled = 0;
+        set_beat_sync(0);
         usbb_beat_bend = 0;
-        reset_beat_tracking();
         if (toggle || beat_toggle)
             c850_ui_flash("BPM LOCK ACTIVE");
         return;
@@ -332,8 +460,7 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
             return;
         }
         if (usbb_tempo_requested()) {
-            beat_enabled = !beat_enabled;
-            reset_beat_tracking();
+            set_beat_sync(!beat_enabled);
             c850_ui_flash(beat_enabled ? "BEAT ALIGN" : "TEMPO SYNC ON");
             return;
         }
@@ -349,7 +476,7 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
             c850_ui_flash("NO BEAT GRID");
             return;
         }
-        beat_enabled = beat_toggle;
+        set_beat_sync(beat_toggle);
         usbb_tempo_state = TEMPO_ARMED;
         reference_at = now;
         c850_ui_flash("SYNC WAIT");
@@ -364,14 +491,28 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
         release_pitch("PEER SYNC ON");
         return;
     }
+    if (beat_enabled && usbb_tempo_state == TEMPO_FOLLOWING && jog_moved &&
+        transport_playing(state) && !C850_JOG_TOUCHED && !C850_AUDIO_REVERSE) {
+        /* Let the stock jog bend set the new phase while retaining live BPM sync. */
+        leave_beat_sync();
+    }
+    if ((state != C850_STATE_PLAYING && state != C850_STATE_LOOPING) ||
+        !(reference & TEMPO_REF_REVISION) != !beat_revision) {
+        /* A pause, cue or new master starts a new phase relation. */
+        beat_revision = (reference & TEMPO_REF_REVISION) != 0;
+        forget_beat_anchor();
+        reset_beat_tracking();
+    }
     if (!(reference & TEMPO_REF_GRANTED) || !peer_bpm) {
-        if (beat_enabled && usbb_tempo_state == TEMPO_FOLLOWING &&
+        if (usbb_tempo_state == TEMPO_FOLLOWING &&
             (reference & (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_GRANTED)) ==
                 (TEMPO_REF_BEAT_CONTROL | TEMPO_REF_GRANTED)) {
-            /* The bridge still has a master, but its phase may be stale
-             * during a read or a jog. Hold pitch until fresh timing returns. */
+            /* The bridge still names a master but its phase sample is stale,
+             * as at the end of its track before its transport stops. Keep the
+             * last tempo in either sync mode, slewing off any phase correction,
+             * so this deck is still following when the bridge promotes it. */
             reference_at = now;
-            reset_beat_tracking();
+            apply_beat_bend(0, 0, pitch_limit());
         } else if (now - reference_at >= TEMPO_GRACE_MS)
             release_pitch("NO PLAYING PEER");
         else if (beat_enabled && (reference & TEMPO_REF_BEAT_CONTROL))
@@ -402,10 +543,21 @@ void usbb_tempo_tick(int mounted, u32 reference, u32 peer_phase)
     if (beat_enabled || usbb_beat_bend) {
         u32 local = 0;
 
-        /* On resume or leaving a loop, reacquire from fresh forward phase. */
-        if (beat_enabled && state == C850_STATE_PLAYING && !C850_AUDIO_LOOP_PLAYING)
+        if (beat_enabled && !jog_moved && state == C850_STATE_PLAYING && !C850_AUDIO_LOOP_PLAYING)
             local = usbb_beat_clock();
-        apply_beat_bend(local, peer_phase, limit);
+        if (beat_snap_pending && local && peer_phase) {
+            if (snap_to_peer(peer_phase)) {
+                beat_snap_pending = 0;
+                forget_beat_anchor();
+            }
+            /* Wait for the next sample after a jump, or try again when the
+             * destination is buffered. Keep matching the master's tempo. */
+            local = 0;
+        }
+        if (apply_beat_bend(local, peer_phase, limit)) {
+            usbb_beat_jumps++;
+            leave_beat_sync();
+        }
     } else {
         usbb_tempo_applied_pitch = target;
     }

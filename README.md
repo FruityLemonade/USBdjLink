@@ -104,7 +104,7 @@ export CDJ850_EMU_DIR="$HOME/Documents/cdj-nxs2"
     usbb_link_display usbb_phase_display usbb_phase_tx \
     usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_tempo_flash \
     usbb_save_cue usbb_delete_cue usbb_store_memory_cue \
-    usbb_remove_memory_cue usbb_remove_legacy_cue
+    usbb_remove_memory_cue usbb_remove_legacy_cue usbb_record_history usbb_prepare_toggle
   python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
 )
 cargo build --locked
@@ -139,9 +139,13 @@ cargo run --locked --release -- link-usb /tmp/cdj850-export.img
 
 Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. **MEMORY** and **DELETE** share saved memory cues and loops live, and the bridge writes them to the track's `PIONEER/USBANLZ/.../ANLZ0000.DAT` as a CDJ-850 does on USB-A. That write is one coordinated bridge write per export, never a deck's raw FAT write; the source is no longer read-only. A read-only image or stick is served read-only and the bridge warns that edits stay in memory. Played markers remain session-shared, hot cues are unchanged, and every other block write stays in each deck's temporary overlay.
 
+**TAG TRACK** shares one Tag List per export, as linked NXS2 players share one per storage device. A track tagged or removed on one deck appears on the others, an open **TAG LIST** view updates in place, and a deck that connects later receives the current list. A deck applies changes from the others while its browser is open, which is when the stock Tag List can change, and catches up when you next open it. Like the stock list, it lives in memory and is cleared when the bridge stops. Adding a whole folder with one press is not shared yet.
+
+Every deck still writes its own History into its overlay, as on USB-A. The bridge also keeps one History for the whole set, in play order across all decks, and skips a track that repeats the previous entry. It appends this to the export's `PIONEER/rekordbox/export.pdb` as a `HISTORY nnn` playlist, starting a new one for each bridge run, so rekordbox can import the set as it does a stock player's History. The bridge reserves free pages in `export.pdb` when it opens a writable export, so the file never grows while decks have it mounted. When those pages run out, or on a read-only source, the set's History stays in bridge memory and the bridge prints a warning.
+
 ### Compare beat phase on two CDJ-850s
 
-Connect both decks to the same bridge process and play two tracks with rekordbox beat grids. On either deck, press **INFO** and turn the rotary selector to **Page 2**. The bottom dot-matrix row shows your deck's scrolling beat grid and the red strip below it shows the other deck's grid. The wider marker is beat one. The center tick in the bottom row marks the current playback instant. If the other deck pauses or its timing expires, the red strip clears and the local grid stays visible. In the experimental build, **UTILITY → PHASE METER** enables or disables the page.
+Connect both decks to the same bridge process and play two tracks with rekordbox beat grids. On either deck, press **INFO** and turn the rotary selector to **Page 2**. The bottom dot-matrix row shows two bars of your deck's scrolling beat grid, and the red strip below it shows two bars of the other deck's grid. The wider markers are downbeats. The center tick in the bottom row marks the current playback instant. If the other deck pauses or its timing expires, the red strip clears and the local grid stays visible. In the experimental build, **UTILITY → PHASE METER** enables or disables the page.
 
 The emulator uses a separate relay port for each deck. Pass both ports to one bridge, using the corresponding `CDJ_USBF_HOST` in each deck's environment.
 
@@ -160,7 +164,7 @@ The two-deck check verifies the dot-matrix and red-strip packets through the emu
 
 Play rekordbox-analyzed tracks on both linked decks. On the deck you want to follow, hold **BEAT SELECT** and tap **TEMPO**. The other deck's tempo fader sets the reference. **INFO → Page 2** shows `TEMPO SYNC` while the follower is tracking the reference. Choose a tempo range on the follower that covers the required pitch.
 
-Repeat **BEAT SELECT + TEMPO** to turn sync off. The deck also exits sync after 1.5 seconds without a valid reference. If the fader is away from the applied pitch, the deck shows `MATCH FADER` and holds that speed until the fader crosses it.
+Repeat **BEAT SELECT + TEMPO** to turn sync off. While the bridge keeps the follower's role, the deck holds its last synced tempo even if the master stops sending timing, for example in the last moments of its track. It exits sync after 1.5 seconds without a valid reference once that role is gone. If the fader is away from the applied pitch, the deck shows `MATCH FADER` and holds that speed until the fader crosses it.
 
 ```sh
 "$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_tempo.py \
@@ -171,13 +175,17 @@ Repeat **BEAT SELECT + TEMPO** to turn sync off. The deck also exits sync after 
 
 Hold **BEAT SELECT** and tap **INFO** on the follower to start Beat Sync. You can also use this chord while Tempo Sync is active to switch between the two modes. INFO Page 2 shows `BEAT ALIGN` while the beats converge and `BEAT SYNC` when they settle.
 
-The deck aligns the nearest beats with a gradual speed bend of up to four percentage points within the selected tempo range. Both playheads keep advancing. Leave some room in the follower's tempo range for the bend. Cueing, scratching, reverse, and local loops suspend the correction until normal forward playback resumes.
+When Beat Sync engages during playback, the follower snaps forward or backward to the nearest position on its beat grid that matches the master's beat phase. The jump uses buffered audio. The bar positions can stay different, and INFO Page 2 still shows each deck's downbeats. Once the beats line up, a small speed bend tracks the remaining timing error. Cueing, scratching, reverse, and local loops suspend correction until normal forward playback resumes.
 
-With **Beat Sync** and **Quantize** on, press **PLAY** on the cued or paused follower to start from its current position on the master's next beat. Press PLAY again before the start to cancel. A cue or track change also cancels the queued start. If you press PLAY without a usable master clock, playback starts normally.
+A jog nudge during playback switches the follower to **Tempo Sync**. The wheel applies the stock bend, your timing adjustment stays in place, and the deck keeps following the master's BPM. INFO Page 2 shows `TEMPO SYNC`. Press **BEAT SELECT + INFO** again to snap back to the nearest matching beat.
 
-When the master pauses or finishes its track, a playing Beat Sync follower automatically takes over at its current speed. **INFO → Page 2** shows `SYNC MASTER`. If the fader is away from the held speed, move it across that setting to take local control. The new master keeps its role if the former master resumes.
+Beat Sync never bends the follower's tempo to chase a jump. If either deck jumps off the beat grid while Beat Sync is engaged, for example with an off-beat Hot Cue, a loop that is not a whole number of beats, a loop exit, REV or a scratch, the follower switches to **Tempo Sync** at the master's tempo and keeps the new offset. Jumps by whole beats, such as quantized Hot Cues, whole-beat loops and Slip returns, keep Beat Sync. Press **BEAT SELECT + INFO** to snap back to the nearest matching beat.
 
-The two-deck checks use QEMU's real-time clock mode. The alignment check starts with an intentional offset, checks both playheads for jumps and requires a sustained lock within one eighth of a beat. The transport check measures an off-beat Play press against the master's grid and checks uninterrupted handoff on pause and at natural track end. Pass `--work-dir` to retain the logs and panel captures.
+With **Beat Sync** and **Quantize** on, press **PLAY** on the cued or paused follower to start at the next matching beat phase on the master. A cue on a beat starts on the next usable master beat. Press PLAY again before the start to cancel. A cue or track change also cancels the queued start. If the master clock is unavailable when you press PLAY or drops before the scheduled beat, the deck starts normally from the cue or paused position.
+
+When the master pauses or finishes its track, its playing follower automatically takes over at its current speed in either Beat Sync or Tempo Sync. This includes a follower you just nudged. **INFO → Page 2** shows `SYNC MASTER`. If the fader is away from the held speed, move it across that setting to take local control. The new master keeps its role if the former master resumes.
+
+The two-deck checks use QEMU's real-time clock mode. The alignment check exercises snaps in both directions, checks for sustained lock within one eighth of a beat while the downbeats remain offset, and verifies that a jog nudge leaves the follower in Tempo Sync until Beat Sync is re-engaged. The transport check exercises queued Play with and without clock loss, a pause handoff after a jog nudge, and a handoff at natural track end. Pass `--work-dir` to retain the logs and panel captures.
 
 ```sh
 "$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_beat.py \

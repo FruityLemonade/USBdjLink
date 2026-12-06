@@ -83,15 +83,18 @@ def check_rails(deck, capture, offset, *, peer):
         for local, red in phase_frames(capture, offset):
             downbeat = tuple(i for i, sample in enumerate(local) if sample == 15)
             beats = tuple(i for i, sample in enumerate(local) if sample == 9)
-            if len(downbeat) == 2 and len(beats) == 3 and len(red) == (5 if peer else 0):
-                assert any((i + 1) % 100 in downbeat for i in downbeat)
+            if len(downbeat) == 4 and len(beats) == 6 and len(red) == (10 if peer else 0):
                 assert any(
-                    all((i + 25 * n) % 100 in beats for n in range(1, 4))
-                    for i in downbeat
+                    {(i + n) % 100 for n in (0, 1, 50, 51)} == set(downbeat)
+                    and {(i + n + bar) % 100 for n in (step, 25, 25 + step)
+                         for bar in (0, 50)} == set(beats)
+                    for i in downbeat for step in (12, 13)
                 )
                 if peer:
                     assert any(
-                        all((i + n) % 100 in red for n in (1, 25, 50, 75)) for i in red
+                        {(i + n + bar) % 100 for n in (0, 1, step, 25, 25 + step)
+                         for bar in (0, 50)} == set(red)
+                        for i in red for step in (12, 13)
                     )
                 local_frames.add(downbeat)
                 peer_frames.add(red)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check quantized Play and both automatic Beat Sync master handoffs."""
+"""Check queued Play, clock-loss fallback, and master handoff in both sync modes."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -10,11 +10,14 @@ import subprocess
 import tempfile
 import time
 
-from check_usbb_beat import FRAMES_PER_BEAT, beat_error, check_playhead, frame_at, paired_frames
+from check_usbb_beat import (
+    BEATS_PER_BAR, FRAMES_PER_BEAT, check_jog, check_playhead, frame_at, paired_frames,
+)
 from check_usbb_link import ROOT, TICK_MS, boot, free_udp_port, tbl, tr
 from check_usbb_phase import DRIVE, PLAY_FRAME, load, phase_page
 from check_usbb_tempo import (
-    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, OFF, signed_pitch, sync_state, toggle_sync,
+    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, OFF, PICKUP, signed_pitch, sync_state,
+    toggle_sync,
 )
 
 TRACK_LENGTH = 0x0C7F650C
@@ -61,36 +64,85 @@ def arm_follower(deck):
     raise AssertionError("follower did not arm Beat Sync")
 
 
+def check_clock_drop(master, follower):
+    queue_address = follower.symbols["play_queued"]
+    phase_address = follower.symbols["phase_peer"]
+    phase_at_address = follower.symbols["phase_peer_at"]
+    cue_frame = follower.rw(PLAY_FRAME)
+    cue_phase = cue_frame * 124 / 4500
+    presses = symbol(follower, "quantized_plays")
+    snaps = symbol(follower, "beat_snaps")
+
+    def time_to_drop_clock():
+        clock = follower.rw(phase_address)
+        age = follower.rw(TICK_MS) - follower.rw(phase_at_address)
+        if not clock or not 0 <= age < 100:
+            return False
+        master_phase = (clock >> 16) / 1024 + age / (clock & 0xFFFF)
+        # Keep the scheduled start far enough away for the master sample to expire.
+        return 0.75 <= (cue_phase - master_phase) % 1 <= 0.98
+
+    follower.wait("fresh clock early enough in the beat to interrupt Play", time_to_drop_clock)
+    follower.key("play", 120)
+    follower.wait("Play queued before losing the clock", lambda: follower.rb(queue_address))
+    master.q("stop")
+    try:
+        follower.wait("follower played after losing the master clock",
+                      lambda: is_playing(follower) and follower.rw(PLAY_FRAME) > cue_frame)
+        assert not follower.rb(queue_address)
+        assert symbol(follower, "quantized_plays") == presses, "Play fired before clock loss"
+        assert symbol(follower, "beat_snaps") == snaps, "fallback Play moved the cue"
+    finally:
+        master.q("cont")
+    print("PASS queued Play started from the cue after the master clock expired", flush=True)
+
+
 def check_start(pool, master, follower):
     follower.wait("follower paused", lambda: follower.rb(tbl.STATE_USB) in (5, 6))
-    # Stock playback can report state 3 before it publishes stable phase.
-    # A guest resumed after setup may also need to catch up on control polls.
-    arm_follower(follower)
-    master.wait("reference is master", lambda: symbol(master, "sync_master"))
+    wait_for_clock(follower)
 
-    # Start deliberately off the beat. Read both playheads concurrently to
-    # timestamp the first advancing follower frame against the master's grid.
-    follower.wait("master partway through a beat",
-                  lambda: 0.26 <= beat_error(master.rw(PLAY_FRAME), 0) <= 0.48)
+    # The cue's matching bar position is more than half a bar away. Play
+    # should fire at the first matching beat phase anyway.
+    # Both fixture grids start at frame zero, at 128 and 124 BPM respectively.
+    cue_frame = follower.rw(PLAY_FRAME)
+    cue_phase = (cue_frame * 124 / 4500) % BEATS_PER_BAR
+
+    def beats_until_match(master_frame):
+        return (cue_phase - master_frame / FRAMES_PER_BEAT) % BEATS_PER_BAR
+
+    follower.wait("cue phase is more than half a bar away",
+                  lambda: 2.45 <= beats_until_match(master.rw(PLAY_FRAME)) <= 2.85)
     presses = symbol(follower, "quantized_plays")
+    snaps = symbol(follower, "beat_snaps")
     pressed_tick = follower.rw(TICK_MS)
-    (_, master_frame), (_, cue_frame) = paired_frames(pool, master, follower)
-    next_beat = int(master_frame / FRAMES_PER_BEAT) + 1
+    (_, master_frame), (_, current_frame) = paired_frames(pool, master, follower)
+    assert current_frame == cue_frame
+    assert beats_until_match(master_frame) > 2
+    target_beat = master_frame / FRAMES_PER_BEAT + beats_until_match(master_frame) % 1
     pressed_at = time.monotonic()
     follower.key("play", 120)
-    wall_deadline = pressed_at + 2
+    wall_deadline = pressed_at + min(12, follower.limit)
+    next_sample = pressed_at
+    queue_trace = []
     while time.monotonic() < wall_deadline:
         (master_at, master_frame), (started_at, frame) = paired_frames(pool, master, follower)
         if frame > cue_frame:
-            error = master_frame / FRAMES_PER_BEAT - next_beat
+            error = master_frame / FRAMES_PER_BEAT - target_beat
             assert symbol(follower, "quantized_plays") == presses + 1, "Play bypassed the queue"
+            assert symbol(follower, "beat_snaps") == snaps, "queued Play moved the cue"
             assert abs(master_at - started_at) < 0.025
             assert abs(error) <= 0.125, f"first advancing frame was {error:+.3f} beats off"
             assert symbol(follower, "quantized_play_tick_ms") - pressed_tick >= 100
-            print(f"PASS off-beat Play started within {abs(error):.3f} beat of the master", flush=True)
+            print(f"PASS queued Play started within {abs(error):.3f} beat of the next matching beat",
+                  flush=True)
             return
+        if started_at >= next_sample:
+            queue_trace.append((round(started_at - pressed_at, 2), master_frame,
+                                follower.rb(follower.symbols["play_queued"]),
+                                follower.rw(follower.symbols["phase_peer"])))
+            next_sample = started_at + 0.15
         time.sleep(0.005)
-    raise AssertionError("queued Play did not start")
+    raise AssertionError(("queued Play did not start", queue_trace))
 
 
 def check_handoff(deck, stop, *, ending=False):
@@ -98,6 +150,9 @@ def check_handoff(deck, stop, *, ending=False):
     assert sync_state(deck) == FOLLOWING
     previous = frame_at(deck)
     if not ending:
+        assert not deck.rb(deck.symbols["beat_enabled"]), "follower is still in Beat Sync"
+        pitch_before_pause = signed_pitch(deck, DSP_PITCH)
+        assert pitch_before_pause > 200, "the 124 BPM follower should be sped up before handoff"
         stop.key("play", 120)
     deadline = time.monotonic() + deck.limit
     last_playing_frame = 0
@@ -119,11 +174,13 @@ def check_handoff(deck, stop, *, ending=False):
             assert not symbol(deck, "beat_bend")
             held = signed_pitch(deck, DSP_PITCH)
             if not ending:
-                # The follower was playing a 124 BPM track at about 128 BPM.
-                assert held > 200, "promotion returned pitch to the centered fader"
+                assert held == pitch_before_pause, (pitch_before_pause, held)
             time.sleep(0.12)
             assert signed_pitch(deck, DSP_PITCH) == held
-            print(f"PASS automatic master handoff {'at track end' if ending else 'on pause'} "
+            if not ending:
+                assert sync_state(deck) == PICKUP
+            scenario = "at track end" if ending else "from Tempo Sync on pause"
+            print(f"PASS automatic master handoff {scenario} "
                   f"with continuous playback at {held / 100:+.2f}% pitch", flush=True)
             return
         time.sleep(0.035)
@@ -195,7 +252,12 @@ def check(args, images, work):
                     first_start = load(first)
 
                 try:
+                    arm_follower(second)
+                    first.wait("reference is master", lambda: symbol(first, "sync_master"))
+                    check_clock_drop(first, second)
+                    second.press("play")
                     check_start(pool, first, second)
+                    check_jog(first, second, 1)
                     check_handoff(second, first)
                     phase_page(second, second_start, "SYNC MASTER")
 
@@ -203,6 +265,11 @@ def check(args, images, work):
                     first.wait("former master playing again", lambda: is_playing(first))
                     assert symbol(second, "sync_master") and not symbol(first, "sync_master")
                     arm_follower(first)
+                    first.wait("initial snap resolved before monitoring handoff",
+                               lambda: not first.rb(first.symbols["beat_snap_pending"]))
+                    snapped_frame = first.rw(PLAY_FRAME)
+                    first.wait("follower advancing after engagement",
+                               lambda: first.rw(PLAY_FRAME) > snapped_frame + 2)
                     check_handoff(first, second, ending=True)
                     phase_page(first, first_start, "SYNC MASTER")
                 except (AssertionError, TimeoutError):

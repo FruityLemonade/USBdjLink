@@ -18,19 +18,19 @@
 #define UI_D156             C850_U8(0x0CE6D156)                 /* toggled with D154 */
 #define UI_NAME             (C850_SETTINGS + 3)                 /* HISTORY name, 32 bytes */
 
-/* Pool 0x0C064DDC: serialize the stock or Waveform saved-cue display first.
- * The USBdjLink phase page can then replace both auxiliary displays. */
+/* Pool 0x0C064DDC: the phase page owns both auxiliary displays. */
 int waveform_center_marker(void) __attribute__((weak));
+int usbb_phase_active(void) __attribute__((weak));
 void usbb_phase_tx(void) __attribute__((weak));
 
 int c850_ui_tx_saved_cues(void)
 {
-    int result = waveform_center_marker ? waveform_center_marker() :
-        C850_FN(0x0C0664A8, int, (void))();
-
-    if (usbb_phase_tx)
+    if (usbb_phase_active && usbb_phase_active() && usbb_phase_tx) {
         usbb_phase_tx();
-    return result;
+        return 0;
+    }
+    return waveform_center_marker ? waveform_center_marker() :
+        C850_FN(0x0C0664A8, int, (void))();
 }
 
 /* ---- keys ---- */

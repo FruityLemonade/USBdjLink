@@ -181,7 +181,7 @@ issues. `f55380c` fixed them:
   make the allocator hand out another file's clusters.
 - New loops use the stock out `+1` (`end * 2 + 1`). Points keep the
   rekordbox-export divisor-1000 form because the 850 trace's stock point
-  records use divisor 1000; loops use the stock divisor 150. This decision is
+  records use divisor 1000; loops use the stock divisor 150. (Superseded 2026-12-06: a USB-A capture shows stock points also use divisor 150 with linked records; the bridge now writes that form.) This decision is
   recorded in the spec and plan.
 - Added tests for `write_mount`, `Volume::check` (via `mount_source`), a full
   `Export::write_cues` image round-trip, FAT32 shrink/zero, and the check's

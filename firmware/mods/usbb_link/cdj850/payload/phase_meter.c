@@ -9,6 +9,8 @@
 #define PM_REC_TRACK(r) C850_S16((r) + 0x14u)
 #define PM_REC_VALID    3u
 #define PM_GRID_VALID   C850_U32(C850_GRID_CTX + 0x70u)
+#define DSP_SPEED_ONE  0x080000u
+#define DSP_SPEED_MASK 0x3FFFFFu /* SHI word 1 without Master Tempo */
 
 #define PM_CODE_0       0x13u
 #define PM_CODE_1       0x14u
@@ -105,22 +107,18 @@ static void pm_strip_records(void)
 }
 
 /* Read the resident PQTZ window without paging it in from the USB volume. */
-static u32 pm_grid_clock(u32 *base_bpm)
+static int pm_grid_position(u32 ms, u32 *window, u32 *count, u32 *index)
 {
-    u32 window = C850_GRID_WINDOW_INDEX;
-    u32 first = window * 500u, total = C850_GRID_BEAT_COUNT;
-    u32 ms = C850_PLAY_FRAME * 40u / 3u;
-    u32 n, lo, hi, start, duration, beat;
-    u32 bpm;
-    s32 offset, speed;
+    u32 page = C850_GRID_WINDOW_INDEX;
+    u32 first = page * 500u, total = C850_GRID_BEAT_COUNT;
+    u32 n, lo, hi;
 
-    *base_bpm = 0;
     if (C850_IS_USB_MODE != 1 || PM_GRID_VALID != 1u || total <= first)
         return 0;
     n = total - first;
     if (n > 1000u)
         n = 1000u;
-    if ((ms < C850_GRID_TIME_MS(0) && window != 0u) ||
+    if ((ms < C850_GRID_TIME_MS(0) && page != 0u) ||
         (ms >= C850_GRID_TIME_MS(n - 1u) && first + n < total))
         return 0;
 
@@ -133,30 +131,46 @@ static u32 pm_grid_clock(u32 *base_bpm)
         else
             hi = mid;
     }
-    start = C850_GRID_TIME_MS(lo);
-    beat = C850_GRID_BEAT_IN_BAR(lo);
+    *window = page;
+    *count = n;
+    *index = lo;
+    return 1;
+}
+
+static u32 pm_beat_duration(u32 index, u32 count, u32 start)
+{
+    u32 next = index + 1u < count ? C850_GRID_TIME_MS(index + 1u) : 0;
+    u32 bpm = C850_GRID_BPM100(index);
+    u32 duration = next > start ? next - start : bpm ? 6000000u / bpm : 0;
+
+    return duration >= 50u && duration <= 6000u ? duration : 0;
+}
+
+static u32 pm_grid_clock(u32 *base_bpm, u32 speed)
+{
+    u32 ms = C850_PLAY_FRAME * 40u / 3u;
+    u32 window, n, index, start, duration, beat, bpm;
+    s32 offset;
+
+    *base_bpm = 0;
+    if (!pm_grid_position(ms, &window, &n, &index))
+        return 0;
+    start = C850_GRID_TIME_MS(index);
+    beat = C850_GRID_BEAT_IN_BAR(index);
     if (beat < 1u || beat > 4u)
         return 0;
-    if (lo + 1u < n && C850_GRID_TIME_MS(lo + 1u) > start)
-        duration = C850_GRID_TIME_MS(lo + 1u) - start;
-    else if (C850_GRID_BPM100(lo))
-        duration = 6000000u / C850_GRID_BPM100(lo);
-    else
+    duration = pm_beat_duration(index, n, start);
+    if (!duration)
         return 0;
-    if (duration < 50u || duration > 6000u)
-        return 0;
+    bpm = C850_GRID_BPM100(index);
     if (PM_GRID_VALID != 1u || C850_GRID_WINDOW_INDEX != window)
         return 0;
-    bpm = C850_GRID_BPM100(lo);
     *base_bpm = bpm ? bpm : (6000000u + duration / 2u) / duration;
     offset = (s32)(ms - start) % (s32)(4u * duration);
     if (offset < 0)
         offset += 4u * duration;
-    speed = 10000 + c850_effective_pitch();
-    if (speed <= 0)
-        return 0;
-    {
-        u32 period = duration * 10000u / (u32)speed;
+    if (speed) {
+        u32 period = (duration * DSP_SPEED_ONE + speed / 2u) / speed;
         u32 phase = ((beat - 1u) * PHASE_BEAT + (u32)offset * PHASE_BEAT / duration) & PHASE_MASK;
         if (period >= 100u && period <= 3000u)
             return phase << 16 | period;
@@ -164,11 +178,64 @@ static u32 pm_grid_clock(u32 *base_bpm)
     return 0;
 }
 
+static int pm_snap_delta(u32 pos, u32 phase, u32 index, u32 count, s32 *delta)
+{
+    u32 start = C850_GRID_TIME_MS(index);
+    u32 duration = pm_beat_duration(index, count, start);
+    /* Seven PCM blocks per 75 Hz frame gives 21 blocks per 40 ms. */
+    u32 scale = 40u * PHASE_BEAT;
+    u32 target;
+
+    if (!duration)
+        return 0;
+    target = start / 40u * 21u +
+        (((start % 40u) * PHASE_BEAT + duration * phase) * 21u + scale / 2u) / scale;
+    *delta = (s32)target - (s32)pos;
+    return 1;
+}
+
+/* Find the closest occurrence of the master's fractional beat. Adjacent
+ * intervals can have different lengths on a variable grid. */
+int usbb_grid_snap_delta(u32 pos, u32 phase, s32 *delta)
+{
+    u32 ms = pos / 21u * 40u + pos % 21u * 40u / 21u;
+    u32 window, n, index;
+    s32 current, adjacent;
+
+    if (!pm_grid_position(ms, &window, &n, &index) ||
+        !pm_snap_delta(pos, phase, index, n, &current))
+        return 0;
+    if (((current < 0 && index + 1u < n) || (current > 0 && index > 0)) &&
+        pm_snap_delta(pos, phase, current < 0 ? index + 1u : index - 1u, n, &adjacent)) {
+        s32 distance = current < 0 ? -current : current;
+        s32 other_distance = adjacent < 0 ? -adjacent : adjacent;
+        if (other_distance < distance)
+            current = adjacent;
+    } else {
+        /* Don't substitute a long jump when the nearest occurrence could
+         * lie outside the resident grid or before the first beat. */
+        u32 duration = pm_beat_duration(index, n, C850_GRID_TIME_MS(index));
+        if ((u32)(current < 0 ? -current : current) > duration * 21u / 80u)
+            return 0;
+    }
+    if (PM_GRID_VALID != 1u || C850_GRID_WINDOW_INDEX != window)
+        return 0;
+    *delta = current;
+    return 1;
+}
+
+u32 usbb_grid_clock(void)
+{
+    u32 base;
+
+    return pm_grid_clock(&base, DSP_SPEED_ONE);
+}
+
 u32 usbb_grid_bpm100(void)
 {
     u32 base;
 
-    pm_grid_clock(&base);
+    pm_grid_clock(&base, DSP_SPEED_ONE);
     return base;
 }
 
@@ -179,7 +246,9 @@ u32 usbb_phase_sample(u32 *bpm100)
     *bpm100 = 0;
     if ((state == C850_STATE_PLAYING || state == C850_STATE_LOOPING) &&
         C850_AUDIO_STATE == 3 && !C850_AUDIO_REVERSE && !C850_SPEED_SUBSTATE) {
-        u32 base, clock = pm_grid_clock(&base);
+        /* The phase estimate follows the stock DSP rate during a rim nudge.
+         * Keep BPM at the underlying pitch so the follower's tempo stays put. */
+        u32 base, clock = pm_grid_clock(&base, C850_DSP_TARGET_SPEED & DSP_SPEED_MASK);
         if (clock)
             *bpm100 = usbb_playing_bpm100(base);
         return clock;
@@ -194,11 +263,11 @@ u32 usbb_beat_clock(void)
     if (C850_AUDIO_STATE == 3 && !C850_AUDIO_REVERSE && !C850_SPEED_SUBSTATE &&
         !C850_JOG_TOUCHED && !(C850_K0 & (C850_K0_CUE | C850_K0_REV |
                                         C850_K0_SEARCH_REV | C850_K0_SEARCH_FWD)))
-        return pm_grid_clock(&base);
+        return pm_grid_clock(&base, C850_DSP_TARGET_SPEED & DSP_SPEED_MASK);
     return 0;
 }
 
-enum { MODE_TITLE = 10, MODE_INFO = 11, COLUMNS = 100, BEAT_COLUMNS = 25 };
+enum { MODE_TITLE = 10, MODE_INFO = 11, COLUMNS = 100, DISPLAY_BEATS = 8 };
 #define TX_FRAME(i) ((volatile u8 *)(0x0C9D07D0u + (i) * 16u))
 #define TX_LAST        C850_U32(0x0C9D0AC0)
 #define TX_TEXT_LAST   C850_U8(0x0C9D0B15)
@@ -207,6 +276,11 @@ enum { MODE_TITLE = 10, MODE_INFO = 11, COLUMNS = 100, BEAT_COLUMNS = 25 };
 
 static u8 pm_open;
 static u32 pm_local, pm_peer;
+
+int usbb_phase_active(void)
+{
+    return pm_open;
+}
 
 static void pm_row(int r, u8 type, const char *text)
 {
@@ -244,7 +318,6 @@ C850_UI_UTILITY_ITEM(pm_utility_item);
 void usbb_phase_display(u32 *regs, u32 *sp)
 {
     const char *status;
-    u32 base;
     u8 cursor;
     int was_open = pm_open;
 
@@ -270,7 +343,7 @@ void usbb_phase_display(u32 *regs, u32 *sp)
     if (cursor != 2u)
         goto leave;
 
-    pm_local = pm_grid_clock(&base);
+    pm_local = usbb_grid_clock();
     pm_peer = usbb_phase_peer();
     status = usbb_tempo_status();
     if (!status)
@@ -294,11 +367,13 @@ leave:
 
 static unsigned pm_column(u32 clock, unsigned beat)
 {
-    unsigned elapsed = ((clock >> 16) * COLUMNS) / (4u * PHASE_BEAT);
-    return (COLUMNS + COLUMNS / 2 + beat * BEAT_COLUMNS - elapsed) % COLUMNS;
+    unsigned span = DISPLAY_BEATS * PHASE_BEAT;
+    unsigned distance = (span + beat * PHASE_BEAT - (clock >> 16)) % span;
+
+    return (COLUMNS / 2 + distance * COLUMNS / span) % COLUMNS;
 }
 
-/* Replace the two auxiliary displays just before MAIN publishes the TX length.
+/* Emit the two auxiliary displays just before MAIN publishes the TX length.
  * The stock serializer still owns the header, text rows and SCIF1 checksum. */
 void usbb_phase_tx(void)
 {
@@ -312,10 +387,11 @@ void usbb_phase_tx(void)
     for (i = 0; i < COLUMNS; i++)
         local[i] = pm_local ? 3u : 0;
     if (pm_local) {
-        for (beat = 0; beat < 4; beat++) {
+        for (beat = 0; beat < DISPLAY_BEATS; beat++) {
             unsigned col = pm_column(pm_local, beat);
-            local[col] = beat == 0 ? 15u : 9u;
-            if (beat == 0)
+            int downbeat = beat % (PHASE_BAR / PHASE_BEAT) == 0;
+            local[col] = downbeat ? 15u : 9u;
+            if (downbeat)
                 local[(col + 1u) % COLUMNS] = 15u;
         }
         if (local[COLUMNS / 2] < 6u)
@@ -340,10 +416,10 @@ void usbb_phase_tx(void)
     for (i = 2; i < 15; i++)
         frame[i] = 0;
     if (pm_peer) {
-        for (beat = 0; beat < 4; beat++) {
+        for (beat = 0; beat < DISPLAY_BEATS; beat++) {
             unsigned col = pm_column(pm_peer, beat);
             frame[2 + col / 8] |= (u8)(0x80u >> (col % 8u));
-            if (beat == 0) {
+            if (beat % (PHASE_BAR / PHASE_BEAT) == 0) {
                 col = (col + 1u) % COLUMNS;
                 frame[2 + col / 8] |= (u8)(0x80u >> (col % 8u));
             }

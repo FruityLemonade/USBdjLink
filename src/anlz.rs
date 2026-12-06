@@ -4,6 +4,12 @@
 //! The stock CDJ-850 writes saved memory cues and loops into `PCOB` type 0 of
 //! the track's `ANLZ0000.DAT`. This module changes only that section: hot cues
 //! (`PCOB` type 1) and every other section stay byte-for-byte.
+//!
+//! The deck reads a memory `PCOB` as a list linked in time order, not in
+//! storage order: the header's `+0x14` names the earliest entry, and each
+//! `PCPT` keeps the next and previous entries' indices at `+0x18`, `0xFFFF`
+//! for none. A stock CDJ-850 also sets `+0x10` to 3 and writes every point and
+//! loop with status 1 and divisor 150 (half-frames); see `synthesize`.
 
 use std::io;
 
@@ -45,20 +51,21 @@ pub(crate) fn rewrite_memory_cues(data: &[u8], cues: &[[u32; 7]]) -> io::Result<
             None => records.push(synthesize(cue)),
         }
     }
+    let head = link(&mut records, cues);
 
     let mut replaced = false;
     let mut body = Vec::new();
     body.extend_from_slice(&data[..header_len]);
     for (tag, section) in &sections {
         if *tag == *b"PCOB" && section_type(section) == Some(MEMORY_PCOB) {
-            body.extend_from_slice(&build_pcob(section, &records)?);
+            body.extend_from_slice(&build_pcob(section, &records, head)?);
             replaced = true;
         } else {
             body.extend_from_slice(section);
         }
     }
     if !replaced {
-        body.extend_from_slice(&build_pcob(&empty_pcob(), &records)?);
+        body.extend_from_slice(&build_pcob(&empty_pcob(), &records, head)?);
     }
     let total = body.len() as u32;
     put_be32(&mut body, 8, total);
@@ -143,34 +150,38 @@ fn record_matches(record: &[u8], cue: &[u32; 7]) -> bool {
     frames(be32(record, 0x20)) == cue[1] && (!is_loop || frames(be32(record, 0x24)) == cue[2])
 }
 
+/// A record as a stock CDJ-850 writes it from USB-A: status 1, divisor 150,
+/// start and end in half-frames (end `2 * end + 1`, or 1 for a point), and the
+/// start frame again at `+0x28`. `link` fills in `+0x18`.
 fn synthesize(cue: &[u32; 7]) -> Vec<u8> {
+    let is_loop = cue[0] & 1 != 0;
     let mut record = vec![0; PCPT_LEN];
     record[..4].copy_from_slice(b"PCPT");
     put_be32(&mut record, 4, 0x1c);
     put_be32(&mut record, 8, PCPT_LEN as u32);
-    put_be32(&mut record, 0x0c, 0);
-    if cue[0] & 1 == 0 {
-        put_be32(&mut record, 0x14, 0x0001_0000);
-        put_be32(&mut record, 0x18, 0xffff_ffff);
-        record[0x1c] = 1;
-        put_be16(&mut record, 0x1e, 1000);
-        put_be32(&mut record, 0x20, ((u64::from(cue[1]) * 1000 + 74) / 75) as u32);
-        put_be32(&mut record, 0x24, 0xffff_ffff);
-    } else {
-        put_be32(&mut record, 0x10, 1);
-        put_be32(&mut record, 0x18, 0xffff_0001);
-        record[0x1c] = 2;
-        put_be16(&mut record, 0x1e, 150);
-        put_be32(&mut record, 0x20, cue[1].saturating_mul(2));
-        put_be32(
-            &mut record,
-            0x24,
-            cue[2].saturating_mul(2).saturating_add(1),
-        );
-        put_be32(&mut record, 0x28, cue[1]);
-        put_be32(&mut record, 0x30, 0xffff_ffff);
-    }
+    put_be32(&mut record, 0x10, 1);
+    put_be32(&mut record, 0x18, 0xffff_ffff);
+    record[0x1c] = if is_loop { 2 } else { 1 };
+    put_be16(&mut record, 0x1e, 150);
+    put_be32(&mut record, 0x20, cue[1].saturating_mul(2));
+    let end = if is_loop { cue[2].saturating_mul(2) } else { 0 };
+    put_be32(&mut record, 0x24, end.saturating_add(1));
+    put_be32(&mut record, 0x28, cue[1]);
+    put_be32(&mut record, 0x30, 0xffff_ffff);
     record
+}
+
+/// Chain the records in time order and return the earliest one's index.
+fn link(records: &mut [Vec<u8>], cues: &[[u32; 7]]) -> u32 {
+    let mut order: Vec<usize> = (0..records.len()).collect();
+    order.sort_by_key(|&index| (cues[index][1], cues[index][0] & 1, index));
+    let none = 0xffff_u32;
+    for (rank, &index) in order.iter().enumerate() {
+        let next = order.get(rank + 1).map_or(none, |&i| i as u32);
+        let previous = rank.checked_sub(1).map_or(none, |r| order[r] as u32);
+        put_be32(&mut records[index], 0x18, next << 16 | previous);
+    }
+    order.first().map_or(0xffff_ffff, |&index| index as u32)
 }
 
 fn empty_pcob() -> Vec<u8> {
@@ -184,14 +195,18 @@ fn empty_pcob() -> Vec<u8> {
     section
 }
 
-fn build_pcob(original: &[u8], records: &[Vec<u8>]) -> io::Result<Vec<u8>> {
+fn build_pcob(original: &[u8], records: &[Vec<u8>], head: u32) -> io::Result<Vec<u8>> {
     let header = be32(original, 4) as usize;
     if header < PCOB_HEADER || header > original.len() {
         return Err(invalid("bad memory PCOB header"));
     }
     let mut section = original[..header].to_vec();
     put_be32(&mut section, 8, (header + records.len() * PCPT_LEN) as u32);
+    if !records.is_empty() {
+        put_be16(&mut section, 16, 3);
+    }
     put_be16(&mut section, 18, records.len() as u16);
+    put_be32(&mut section, 20, head);
     for record in records {
         section.extend_from_slice(record);
     }
@@ -239,7 +254,11 @@ mod tests {
     fn pcob(typ: u32, records: &[Vec<u8>]) -> Vec<u8> {
         let mut section = empty_pcob();
         put_be32(&mut section, 12, typ);
-        put_be32(&mut section, 8, (PCOB_HEADER + records.len() * PCPT_LEN) as u32);
+        put_be32(
+            &mut section,
+            8,
+            (PCOB_HEADER + records.len() * PCPT_LEN) as u32,
+        );
         put_be16(&mut section, 18, records.len() as u16);
         for record in records {
             section.extend_from_slice(record);
@@ -275,9 +294,7 @@ mod tests {
         let (_, sections) = parse_sections(data).unwrap();
         let (_, section) = sections
             .iter()
-            .find(|(tag, section)| {
-                *tag == *b"PCOB" && section_type(section) == Some(MEMORY_PCOB)
-            })
+            .find(|(tag, section)| *tag == *b"PCOB" && section_type(section) == Some(MEMORY_PCOB))
             .unwrap();
         section.as_ptr() as usize - data.as_ptr() as usize
     }
@@ -312,7 +329,11 @@ mod tests {
         assert_eq!(pcobs[0].1, hot);
         assert_eq!(pcobs[1].0, 0);
         assert_eq!(pcobs[1].1.len(), 2);
-        assert_eq!(pcobs[1].1[0], parse(&original)[1].1[0]);
+        // The matched record is kept except for its links.
+        let (kept, before) = (&pcobs[1].1[0], &parse(&original)[1].1[0]);
+        assert_eq!(kept[..0x18], before[..0x18]);
+        assert_eq!(kept[0x1c..], before[0x1c..]);
+        assert_eq!(be32(kept, 0x18), 0x0001_ffff);
         let loop_cue = &pcobs[1].1[1];
         assert_eq!(loop_cue[0x1c], 2);
         assert_eq!(be16(loop_cue, 0x1e), 150);
@@ -320,6 +341,39 @@ mod tests {
         assert_eq!(be32(loop_cue, 0x24), 4681);
         assert_eq!(be32(loop_cue, 0x28), 2250);
         assert_eq!(be32(&out, 8) as usize, out.len());
+    }
+
+    fn words(hex: &str) -> Vec<u8> {
+        hex.split_whitespace()
+            .flat_map(|word| u32::from_str_radix(word, 16).unwrap().to_be_bytes())
+            .collect()
+    }
+
+    /// A point, a loop and a later point, as a stock CDJ-850 saved them from
+    /// USB-A in QEMU, newest first. The stock deck loads all three back.
+    #[test]
+    fn new_cues_match_a_stock_usb_a_save() {
+        let stock = [
+            "50435054 0000001c 00000038 00000000 00000001 00000000 ffff0001 01000096 \
+             000012c6 00000001 00000963 00000000 ffffffff 00000000",
+            "50435054 0000001c 00000038 00000000 00000001 00000000 00000002 02000096 \
+             00000d58 00000e71 000006ac 00000000 ffffffff 00000000",
+            "50435054 0000001c 00000038 00000000 00000001 00000000 0001ffff 01000096 \
+             00000a30 00000001 00000518 00000000 ffffffff 00000000",
+        ]
+        .map(words);
+        let cues = [
+            [0, 2403, 0, 0, 0, 0, 0],
+            [1, 1708, 1848, 0, 0, 0, 0],
+            [0, 1304, 0, 0, 0, 0, 0],
+        ];
+        let out = rewrite_memory_cues(&anlz(&[], &[]), &cues).unwrap();
+        let section = &out[memory_section_offset(&out)..];
+        assert_eq!(
+            section[..PCOB_HEADER],
+            words("50434f42 00000018 000000c0 00000000 00030003 00000002")[..]
+        );
+        assert_eq!(parse(&out)[1].1, stock);
     }
 
     #[test]
@@ -330,6 +384,8 @@ mod tests {
         let pcobs = parse(&out);
         assert_eq!(pcobs[0].1, hot);
         assert_eq!(pcobs[1].1.len(), 0);
+        let section = &out[memory_section_offset(&out)..];
+        assert_eq!(be32(section, 20), 0xffff_ffff);
     }
 
     #[test]

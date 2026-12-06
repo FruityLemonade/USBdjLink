@@ -193,7 +193,10 @@ def check(args):
         first.wait("play past the loop", lambda: first.rw(PLAY_FRAME) > loop[2] + 30)
         first.press("play")
         first.press("cue")
-        first.wait("new cue point settled", lambda: first.rw(CUE_FRAME) > loop[2])
+        # CUE_FRAME only follows a called memory cue. Setting the cue while
+        # paused also moves the loop-in point, so that shows the new cue.
+        first.wait("new cue point settled",
+                   lambda: first.rb(tbl.STATE_USB) == 6 and first.rw(LOOP_IN) > loop[2])
         first.press("memory")
         first.wait("point stored locally", lambda: len(cues(first)) == len(initial) + 1)
         point, = cues(first) - initial
@@ -215,12 +218,19 @@ def check(args):
         if before_files.get(path) != after_files.get(path)
     }
     anlz = find_anlz(after_files, TITLE)
-    assert changed == {anlz}, changed
+    # The first deck played past 60 seconds, so the bridge also appended the
+    # set History to export.pdb, and nothing else.
+    from check_usbb_history import PDB, history
+    assert changed == {anlz, PDB}, changed
+    assert history(before_image) == [], history(before_image)
+    played = history(args.stick)
+    assert len(played) == 1 and played[0][:2] == ("HISTORY 001", 1), played
     persisted = memory_cues(after_files[anlz])
     assert close_cues(final_cues, persisted) and close_cues(persisted, final_cues), (
         final_cues, persisted)
     assert hashlib.sha256(args.stick.read_bytes()).digest() != original
-    print("PASS the source image changed only in the track ANLZ and holds the final cues",
+    print("PASS the source image changed only in the track ANLZ, which holds the final cues,"
+          " and in the export.pdb History",
           flush=True)
 
     port = free_udp_port()
@@ -265,6 +275,13 @@ def check(args):
                 deck.wait("read-only deck ready",
                           lambda: deck.rb(tbl.STATE_USB) in (3, 6))
                 initial = cues(deck)
+                # As on USB-A, MEMORY stores a cue point you set, not the
+                # playing position: pause later in the track and set CUE.
+                deck.wait("read-only deck plays on", lambda: deck.rw(PLAY_FRAME) > 300)
+                deck.press("play")
+                deck.press("cue")
+                deck.wait("read-only cue point set",
+                          lambda: deck.rb(tbl.STATE_USB) == 6 and deck.rw(LOOP_IN) > 300)
                 deck.press("memory")
                 deck.wait("read-only cue shared locally",
                           lambda: len(cues(deck)) == len(initial) + 1)
