@@ -13,11 +13,17 @@ mod lan {
             false
         }
     }
+    pub(crate) struct Offers;
+    impl Offers {
+        pub(crate) fn mount(&self, _: String, _: &str, _: &std::path::Path) {}
+        pub(crate) fn unmount(&self, _: String) {}
+    }
     pub(crate) fn watch(
         _: Options,
         _: std::sync::mpsc::Sender<crate::link::VolumeChange>,
-    ) -> std::io::Result<()> {
-        Ok(())
+        _: std::sync::Arc<crate::phase::Peers>,
+    ) -> std::io::Result<Option<Offers>> {
+        Ok(None)
     }
 }
 mod link;
@@ -36,10 +42,15 @@ use std::path::Path;
 
 const USAGE: &str =
     "usage: cdj850-bridge serve EXPORT.img [PORT] | probe [PORT] | read-sector EXPORT.img [PORT]\n\
-     cdj850-bridge link [--port PORT]... [--lan | --lan-interface IF] (EXPORT | --drive NAME=PATH)...\n\
-     cdj850-bridge link-usb [--auto-usb] [--lan | --lan-interface IF] [EXPORT | --drive NAME=PATH]...\n\
+     cdj850-bridge link [--port PORT]... [LAN] (EXPORT | --drive NAME=PATH)...\n\
+     cdj850-bridge link-usb [--auto-usb] [LAN] [EXPORT | --drive NAME=PATH]...\n\
+     LAN is [--lan | --lan-interface IF] [--lan-serve] [--lan-deck-address IP[,IP]].\n\
      EXPORT is a FAT image, or a folder served read-only. --lan adds the media in\n\
-     Pro DJ Link players on the network.";
+     Pro DJ Link players on the network. --lan-serve also offers the first two\n\
+     folders and sticks to those players as a player's USB and SD slots;\n\
+     --lan-interface lo0 serves on loopback only, for tests. --lan-deck-address\n\
+     puts each connected 850 on the network as a player at one of these\n\
+     addresses, which must be aliases on the interface already.";
 
 fn port(arg: Option<&String>, default: u16) -> io::Result<u16> {
     arg.map_or(Ok(default), |arg| {
@@ -87,6 +98,17 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
             "--auto-usb" if !emulator => auto_usb = true,
             #[cfg(feature = "lan")]
             "--lan" => lan.interface = Some(String::new()),
+            #[cfg(feature = "lan")]
+            "--lan-serve" => lan.serve = true,
+            #[cfg(feature = "lan")]
+            "--lan-deck-address" if !args.is_empty() => {
+                for address in args[0].split(',') {
+                    lan.deck_addresses.push(address.parse().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "expected --lan-deck-address IP[,IP]")
+                    })?);
+                }
+                args = &args[1..];
+            }
             #[cfg(feature = "lan")]
             "--lan-interface" if !args.is_empty() => {
                 lan.interface = Some(args[0].clone());

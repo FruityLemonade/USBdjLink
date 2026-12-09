@@ -18,6 +18,8 @@ const REQUESTED: u8 = 1;
 const BEAT_SYNC: u8 = 2;
 const FOLLOWING: u8 = 4;
 const PLAYING: u8 = 8;
+/// The pseudo-deck that stands for a tempo master on the Pro DJ Link LAN.
+const LAN: u32 = u32::MAX;
 
 pub(crate) fn is_reply(response: &[u8]) -> bool {
     response.starts_with(b"UDJP")
@@ -34,12 +36,13 @@ struct Sample {
     phase: u16,
     period_ms: u16,
     bpm100: u16,
+    max_age: Duration,
 }
 
 impl Sample {
     fn at(&self, now: Instant) -> Option<(u16, u16)> {
         let age = now.saturating_duration_since(self.at);
-        (age <= MAX_AGE).then(|| {
+        (age <= self.max_age).then(|| {
             let advance = age.as_micros() as u32 * BEAT / (u32::from(self.period_ms) * 1000);
             (
                 self.phase.wrapping_add(advance as u16) & BAR_MASK,
@@ -174,8 +177,112 @@ fn wire_bpm(bpm100: u16) -> u16 {
     ((u32::from(bpm100) + 2) / 4).min(0x3fff) as u16
 }
 
+/// A beat from the tempo master on the Pro DJ Link LAN.
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LanBeat {
+    /// When the beat happened.
+    pub at: Instant,
+    /// 0 on the downbeat, up to 3.
+    pub beat_in_bar: u8,
+    /// The master's effective tempo (track tempo times pitch), × 100.
+    pub bpm100: u16,
+}
+
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+impl Decks {
+    /// A LAN tempo master outranks the decks' own: the network has one master,
+    /// and until the decks announce themselves they cannot claim it there.
+    /// When it goes, a synced deck that is playing takes over as usual.
+    fn set_lan(&mut self, beat: Option<LanBeat>, now: Instant) {
+        let Some(beat) = beat.filter(|beat| beat.bpm100 >= 2000 && beat.beat_in_bar < 4) else {
+            if self.decks.remove(&LAN).is_some() {
+                self.update_master(now);
+            }
+            return;
+        };
+        let period_ms = (6_000_000 / u32::from(beat.bpm100)) as u16;
+        self.decks.insert(
+            LAN,
+            Deck {
+                sample: Some(Sample {
+                    at: beat.at,
+                    phase: u16::from(beat.beat_in_bar) * BEAT as u16,
+                    period_ms,
+                    bpm100: beat.bpm100,
+                    // Beats arrive once a beat; carry the clock across one lost packet.
+                    max_age: Duration::from_millis(u64::from(period_ms) * 2).max(MAX_AGE),
+                }),
+                seen: now,
+                flags: PLAYING,
+                track: Some(0),
+            },
+        );
+        if self.follower == Some(LAN) {
+            self.follower = None;
+        }
+        self.set_master(Some((LAN, 0)));
+    }
+}
+
+/// What one 850 is doing, as LAN decks should see it.
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DeckState {
+    /// The deck's session id.
+    pub id: u32,
+    pub playing: bool,
+    /// Beat Sync armed or Tempo Sync following.
+    pub synced: bool,
+    pub master: bool,
+    /// Effective tempo × 100, while the deck's beat clock is fresh.
+    pub bpm100: Option<u16>,
+    /// Place in the bar now, 0..4096 with 1024 a beat, from the 850's own grid.
+    pub phase: Option<u16>,
+}
+
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+impl Decks {
+    fn states(&self, now: Instant) -> Vec<DeckState> {
+        self.decks
+            .iter()
+            .filter(|(&id, _)| id != LAN)
+            .map(|(&id, deck)| {
+                let clock = deck
+                    .sample
+                    .as_ref()
+                    .and_then(|sample| Some((sample.at(now)?.0, sample.bpm100)));
+                DeckState {
+                    id,
+                    playing: deck.flags & PLAYING != 0,
+                    synced: deck.flags & (BEAT_SYNC | FOLLOWING) != 0,
+                    master: self
+                        .master
+                        .is_some_and(|(master, track)| master == id && deck.playing(track)),
+                    bpm100: clock.map(|(_, bpm100)| bpm100),
+                    phase: clock.map(|(phase, _)| phase),
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Peers(Mutex<Decks>);
+
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+impl Peers {
+    /// Follow a tempo master on the LAN from its latest beat, or stop following
+    /// it with `None`.
+    pub(crate) fn set_lan_master(&self, beat: Option<LanBeat>) {
+        self.0.lock().unwrap().set_lan(beat, Instant::now());
+    }
+
+    /// Each connected 850's state now, for announcing it on the LAN.
+    pub(crate) fn states(&self) -> Vec<DeckState> {
+        self.0.lock().unwrap().states(Instant::now())
+    }
+}
 
 pub(crate) struct Session<'a> {
     peers: &'a Peers,
@@ -185,6 +292,8 @@ pub(crate) struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub(crate) fn new(peers: &'a Peers, id: u32) -> Self {
+        // The hello's random id must not be the LAN master's.
+        let id = if id == LAN { id ^ 1 } else { id };
         Self { peers, id, tag: 0 }
     }
 
@@ -262,6 +371,7 @@ impl<'a> Session<'a> {
                     phase,
                     period_ms,
                     bpm100,
+                    max_age: MAX_AGE,
                 })
         } else {
             None
@@ -297,6 +407,7 @@ mod tests {
             phase: 4 * BEAT as u16 - 128,
             period_ms: 500,
             bpm100: 12000,
+            max_age: MAX_AGE,
         };
         assert_eq!(sample.at(at + Duration::from_millis(125)), Some((128, 500)));
         assert_eq!(sample.at(at + MAX_AGE + Duration::from_millis(1)), None);
@@ -325,6 +436,7 @@ mod tests {
                         phase: id as u16,
                         period_ms: 500,
                         bpm100: 12000,
+                        max_age: MAX_AGE,
                     }),
                     seen: now,
                     flags: REQUESTED,
@@ -353,6 +465,7 @@ mod tests {
                             phase: id as u16,
                             period_ms: 500,
                             bpm100: 12000,
+                            max_age: MAX_AGE,
                         }),
                         seen: now,
                         flags: PLAYING,
@@ -417,6 +530,114 @@ mod tests {
         }
     }
 
+    fn deck(now: Instant, flags: u8) -> Deck {
+        Deck {
+            sample: Some(Sample {
+                at: now,
+                phase: 0,
+                period_ms: 500,
+                bpm100: 12000,
+                max_age: MAX_AGE,
+            }),
+            seen: now,
+            flags,
+            track: Some(12),
+        }
+    }
+
+    fn lan_beat(at: Instant, beat_in_bar: u8) -> Option<LanBeat> {
+        Some(LanBeat {
+            at,
+            beat_in_bar,
+            bpm100: 12800,
+        })
+    }
+
+    #[test]
+    fn deck_states_report_each_850_but_not_the_lan_master() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, REQUESTED | FOLLOWING));
+        decks.set_master(Some((1, 12)));
+        let later = now + Duration::from_millis(125);
+        assert_eq!(
+            decks.states(later),
+            [
+                DeckState {
+                    id: 1,
+                    playing: true,
+                    synced: false,
+                    master: true,
+                    bpm100: Some(12000),
+                    phase: Some(256),
+                },
+                DeckState {
+                    id: 2,
+                    playing: false,
+                    synced: true,
+                    master: false,
+                    bpm100: Some(12000),
+                    phase: Some(256),
+                },
+            ]
+        );
+        // A stale clock leaves the tempo and place unknown.
+        let states = decks.states(now + MAX_AGE * 2);
+        assert_eq!((states[0].bpm100, states[0].phase), (None, None));
+
+        decks.set_lan(lan_beat(now, 0), now);
+        let states = decks.states(now);
+        assert_eq!(states.len(), 2);
+        assert!(!states[0].master, "the LAN master outranks deck 1");
+    }
+
+    #[test]
+    fn a_lan_master_drives_a_synced_deck_between_beats() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        decks.set_lan(lan_beat(now, 2), now);
+        assert_eq!(decks.master, Some((LAN, 0)));
+        // 128 BPM is a 468 ms beat; 117 ms later the phase is 2.25 beats.
+        let (phase, index, _) =
+            decks.reference(1, now + Duration::from_millis(117), BEAT_CONTROL_BYTES);
+        assert_eq!((phase, index), (2 * 1024 + 256, GRANTED | 3200));
+        // One lost beat packet is bridged; two are not.
+        let (phase, _, _) =
+            decks.reference(1, now + Duration::from_millis(900), BEAT_CONTROL_BYTES);
+        assert_eq!(phase, (2 * 1024 + 900_000u32 * 1024 / 468_000) as u16 & BAR_MASK);
+        let (phase, index, _) =
+            decks.reference(1, now + Duration::from_millis(1000), BEAT_CONTROL_BYTES);
+        assert_eq!((phase, index), (0, GRANTED));
+    }
+
+    #[test]
+    fn a_lan_master_outranks_a_deck_master_and_hands_back_when_it_stops() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        decks.reference(2, now, BEAT_CONTROL_BYTES);
+        assert_eq!(decks.master, Some((1, 12)));
+
+        decks.set_lan(lan_beat(now, 0), now);
+        let (_, index, _) = decks.reference(1, now, BEAT_CONTROL_BYTES);
+        assert_eq!(index & MASTER, BUSY, "deck 1 is no longer master; deck 2 follows");
+        assert_eq!(decks.reference(2, now, BEAT_CONTROL_BYTES).1, GRANTED | 3200);
+
+        // The LAN master stops: the synced, playing deck takes over.
+        decks.set_lan(None, now);
+        assert_eq!(decks.master, Some((2, 12)));
+        assert_eq!(decks.reference(2, now, BEAT_CONTROL_BYTES).1 & MASTER, MASTER);
+    }
+
+    #[test]
+    fn a_session_cannot_take_the_lan_masters_id() {
+        let peers = Peers::default();
+        assert_ne!(Session::new(&peers, LAN).id, LAN);
+    }
+
     #[test]
     fn tempo_sync_follower_takes_over_at_track_end_or_detach() {
         #[derive(Clone, Copy, Debug)]
@@ -436,6 +657,7 @@ mod tests {
                             phase: id as u16,
                             period_ms: 500,
                             bpm100: 12000,
+                            max_age: MAX_AGE,
                         }),
                         seen: now,
                         flags: PLAYING,

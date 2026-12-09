@@ -5,7 +5,7 @@ Only while a beat grid of the loaded USB track is in RAM (the grid gave the
 deck's tempo, the same proof bpm_decimals uses); otherwise every routine
 passes the stock values through. Code is C in payload/quant_loops.c (shared
 SDRAM payload, mods/payloadbuild.py) plus the shared payload/common/c850_ui.c
-(PAYLOAD_COMMON) and loop_tick.c; the patches are eleven pool-word redirects and
+(PAYLOAD_COMMON) and loop_tick.c; the patches are twelve pool-word redirects and
 one hook on a shared span, no cave bytes. Section 4b.9 of
 docs/cdj850-modding.md has the trace.
 
@@ -38,6 +38,10 @@ docs/cdj850-modding.md has the trace.
   wraps and moves the out of the next pass so that the sum of the pass
   lengths follows the exact grid length (whole frames alternate), then the
   stock handler runs.
+* quant_loops_cue_in: pool 0x0C0E0D48 (FUN_0C0059D2), read only at
+  0x0C0E0C1E in the CUE-in-pause path of the state-3/5 key handler: the cue
+  is built from the same in sector word as LOOP IN, so it moves to the same
+  quantize point.
 * quant_loops_loop_out / _loop_out2: pools 0x0C0E0090 and 0x0C0E02C0
   (audio_send_cmd), read only in the LOOP OUT paths: the out sector (param 5
   of cmd 1 / mode 3) moves to the nearest beat after the loop in.
@@ -132,6 +136,14 @@ MODS = {
         'quant loops: LOOP IN on the nearest grid beat',
         [0xE701, 0xDC47, 0xDA48, 0x4A0B, 0x2C70, 0xDD47, 0x64D1], 2,
         0x0C0059D2, 'quant_loops_loop_in'),
+    # 0x0C0E0C1A: mov.l @(0x0C0E0CB4),r2; jsr/n @r2; mov.l @(0x0C0E0D48),r13; jsr/n @r13;
+    # mov.l @(0x0C7F6468),r13; mov.l @(FUN_0C00586C),r14; jsr @r14; mov.w @r13,r4
+    # (CUE pressed while paused, state 5 or a VINYL hand on the jog: the cue is
+    # taken from the same in sector word as LOOP IN)
+    'quant_loops_cue_in': _redirect(
+        'quant loops: CUE in pause on the nearest grid beat',
+        [0xD226, 0x424B, 0xDD4A, 0x4D4B, 0xDD4A, 0xDE4A, 0x4E0B, 0x64D1], 2,
+        0x0C0059D2, 'quant_loops_cue_in'),
     # 0x0C0E001C: mov #3,r7; bf/s; mov #1,r4; mov.l @(0x0C0E0090),r3; jsr @r3; mov #2,r5;
     # bra 0x0C0E0DFA; add #16,r15
     'quant_loops_loop_out': _redirect(

@@ -89,6 +89,7 @@ dependencies = [
  "libc",
  "nusb",
  "prolink",
+ "prolink-proto",
  "prolink-rekordbox",
  "tokio",
 ]

@@ -82,9 +82,14 @@ fn parse_sections(data: &[u8]) -> io::Result<(usize, Vec<([u8; 4], &[u8])>)> {
     }
     let header_len = be32(data, 4) as usize;
     let total = be32(data, 8) as usize;
-    if header_len < 28 || header_len > total || total != data.len() {
+    // A stock CDJ-850 that removes a cue rewrites the sections and the PMAI
+    // total but leaves the file its old size, so stale bytes can follow
+    // `total`. The deck reads only up to `total`; so do we, and the rewrite
+    // drops the stale tail.
+    if header_len < 28 || header_len > total || total > data.len() {
         return Err(invalid("bad PMAI lengths"));
     }
+    let data = &data[..total];
     let mut sections = Vec::new();
     let mut offset = header_len;
     while offset < total {
@@ -415,6 +420,21 @@ mod tests {
         let mut truncated = anlz(&[point(22_500)], &[]);
         truncated.truncate(40);
         assert!(rewrite_memory_cues(&truncated, &[]).is_err());
+    }
+
+    #[test]
+    fn stale_bytes_after_the_pmai_total_are_dropped() {
+        // As a stock CDJ-850 leaves a file after removing a memory cue: the
+        // PMAI total covers two points, a stale third record follows.
+        let mut original = anlz(&[point(22_500), point(30_000)], &[]);
+        let valid = original.len();
+        original.extend_from_slice(&point(30_000));
+        let out = rewrite_memory_cues(&original, &[[0, 1687, 0, 0, 0, 0, 0]]).unwrap();
+        assert_eq!(be32(&out, 8) as usize, out.len());
+        let memory = parse(&out).into_iter().find(|(kind, _)| *kind == 0).unwrap();
+        assert_eq!(memory.1.len(), 1);
+        let kept = rewrite_memory_cues(&original, &[]).unwrap();
+        assert!(kept.len() < valid);
     }
 
     #[test]

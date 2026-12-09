@@ -7,9 +7,16 @@
 //! memory, and data clusters map to byte ranges of the source's files. Every
 //! directory and file is contiguous, so a FAT sector is computed from the
 //! extent table on demand.
+//!
+//! The deck never writes the volume, but the bridge may rewrite a file in the
+//! source (an analysis file whose memory cues changed): [`VirtualFat::resize`]
+//! then takes its new size. Analysis files get a spare cluster for that, so a
+//! rewrite never moves anything.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use crate::fat::BlockDevice;
 
@@ -32,6 +39,9 @@ pub(crate) trait FileSource: Send + Sync {
     /// Fill `buf` from file `index` (its position in [`VirtualFat::new`]'s list)
     /// at `offset`. The range always lies inside the file.
     fn read(&self, index: usize, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+
+    /// File `index` was replaced in the source: drop anything cached for it.
+    fn reopen(&self, _index: usize) {}
 }
 
 /// A file to place on the volume: its path (with `/` separators) and size.
@@ -52,14 +62,30 @@ struct Dir {
     /// Upper-cased name to child; the first spelling seen wins.
     children: BTreeMap<String, Node>,
     cluster: u32,
-    bytes: Vec<u8>,
+    bytes: RwLock<Vec<u8>>,
 }
 
 struct Placed {
     name: String,
-    size: u64,
+    size: AtomicU64,
     first: u32,
+    clusters: u32,
     index: usize,
+    /// The directory holding the file's short entry, and the entry's offset.
+    entry: (usize, usize),
+}
+
+/// Spare bytes for a file the bridge may rewrite larger: analysis files,
+/// whose memory cue tags grow when a cue is added.
+fn room(name: &str) -> u64 {
+    let name = name.to_ascii_uppercase();
+    if name.starts_with("ANLZ")
+        && [".DAT", ".EXT", ".2EX"].iter().any(|ext| name.ends_with(ext))
+    {
+        CLUSTER
+    } else {
+        0
+    }
 }
 
 struct Extent {
@@ -88,7 +114,7 @@ impl VirtualFat {
             parent: 0,
             children: BTreeMap::new(),
             cluster: ROOT_CLUSTER,
-            bytes: Vec::new(),
+            bytes: RwLock::default(),
         }];
         let mut placed = Vec::new();
         'files: for (index, file) in files.iter().enumerate() {
@@ -116,7 +142,7 @@ impl VirtualFat {
                             parent: dir,
                             children: BTreeMap::new(),
                             cluster: 0,
-                            bytes: Vec::new(),
+                            bytes: RwLock::default(),
                         });
                         dir = next;
                     }
@@ -130,9 +156,11 @@ impl VirtualFat {
                 .insert(leaf.to_uppercase(), Node::File(placed.len()));
             placed.push(Placed {
                 name: (*leaf).to_owned(),
-                size: file.size,
+                size: AtomicU64::new(file.size),
                 first: 0,
+                clusters: 0,
                 index,
+                entry: (0, 0),
             });
         }
 
@@ -154,7 +182,10 @@ impl VirtualFat {
             names.push(entries);
         }
         for (slot, file) in placed.iter_mut().enumerate() {
-            let clusters = file.size.div_ceil(CLUSTER) as u32;
+            let size = *file.size.get_mut();
+            let clusters = (size + if size > 0 { room(&file.name) } else { 0 })
+                .div_ceil(CLUSTER) as u32;
+            file.clusters = clusters;
             if clusters > 0 {
                 file.first = next;
                 extents.push(Extent {
@@ -166,11 +197,19 @@ impl VirtualFat {
             }
         }
         for (index, entries) in names.into_iter().enumerate() {
-            let bytes = render_dir(&dirs, entries, &placed);
-            dirs[index].bytes = bytes;
+            let (bytes, offsets) = render_dir(&dirs, entries, &placed);
+            dirs[index].bytes = RwLock::new(bytes);
+            for (slot, offset) in offsets {
+                placed[slot].entry = (index, offset);
+            }
         }
 
         let used = u64::from(next - ROOT_CLUSTER);
+        let spare: u64 = placed
+            .iter_mut()
+            .filter(|file| file.clusters > 0)
+            .map(|file| u64::from(file.clusters) - file.size.get_mut().div_ceil(CLUSTER).max(1))
+            .sum();
         let total_clusters = used.max(MIN_CLUSTERS);
         let fat_sectors = ((total_clusters + 2) * 4).div_ceil(SECTOR);
         let total_sectors = RESERVED + FATS * fat_sectors + total_clusters * SECTORS_PER_CLUSTER;
@@ -182,7 +221,8 @@ impl VirtualFat {
             fat_sectors,
             total_clusters,
             boot: boot_sector(label, total_sectors as u32, fat_sectors as u32),
-            fsinfo: fsinfo_sector((total_clusters - used) as u32, next),
+            // Spare clusters count as free, as the FAT shows them.
+            fsinfo: fsinfo_sector((total_clusters - used + spare) as u32, next),
         }
     }
 
@@ -192,6 +232,44 @@ impl VirtualFat {
 
     pub(crate) fn file_count(&self) -> usize {
         self.files.len()
+    }
+
+    /// The file at `path` (separated by `/`, any case), by its slot.
+    fn find(&self, path: &str) -> Option<usize> {
+        let mut dir = 0;
+        let mut parts = path.split('/').filter(|part| !part.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            match (self.dirs[dir].children.get(&part.to_uppercase())?, parts.peek()) {
+                (Node::Dir(child), Some(_)) => dir = *child,
+                (Node::File(slot), None) => return Some(*slot),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// How large the file at `path` may grow without moving: its clusters.
+    pub(crate) fn capacity(&self, path: &str) -> io::Result<u64> {
+        let slot = self.find(path).ok_or_else(|| missing(path))?;
+        Ok(u64::from(self.files[slot].clusters) * CLUSTER)
+    }
+
+    /// The source replaced the file at `path`, now `size` bytes long.
+    pub(crate) fn resize(&self, path: &str, size: u64) -> io::Result<()> {
+        let slot = self.find(path).ok_or_else(|| missing(path))?;
+        let file = &self.files[slot];
+        if size > u64::from(file.clusters) * CLUSTER {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("{path} grew past its {} clusters", file.clusters),
+            ));
+        }
+        let (dir, offset) = file.entry;
+        let mut bytes = self.dirs[dir].bytes.write().unwrap();
+        file.size.store(size, Ordering::SeqCst);
+        bytes[offset + 28..offset + 32].copy_from_slice(&(size as u32).to_le_bytes());
+        self.source.reopen(file.index);
+        Ok(())
     }
 
     /// Read whole sectors starting at `sector`.
@@ -251,22 +329,37 @@ impl VirtualFat {
     }
 
     fn content(&self, extent: &Extent, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let len = match extent.content {
-            Node::Dir(index) => self.dirs[index].bytes.len() as u64,
-            Node::File(slot) => self.files[slot].size,
-        };
-        let have = len.saturating_sub(offset).min(buf.len() as u64) as usize;
-        let (data, pad) = buf.split_at_mut(have);
-        if have > 0 {
-            match extent.content {
-                Node::Dir(index) => data.copy_from_slice(
-                    &self.dirs[index].bytes[offset as usize..offset as usize + have],
-                ),
-                Node::File(slot) => self.source.read(self.files[slot].index, offset, data)?,
+        match extent.content {
+            Node::Dir(index) => {
+                let bytes = self.dirs[index].bytes.read().unwrap();
+                let have = (bytes.len() as u64).saturating_sub(offset).min(buf.len() as u64);
+                let (data, pad) = buf.split_at_mut(have as usize);
+                data.copy_from_slice(&bytes[offset as usize..offset as usize + data.len()]);
+                pad.fill(0);
+            }
+            Node::File(slot) => {
+                let file = &self.files[slot];
+                let len = file.size.load(Ordering::SeqCst);
+                let have = len.saturating_sub(offset).min(buf.len() as u64);
+                let (data, pad) = buf.split_at_mut(have as usize);
+                if !data.is_empty() {
+                    self.source.read(file.index, offset, data)?;
+                }
+                pad.fill(0);
             }
         }
-        pad.fill(0);
         Ok(())
+    }
+
+    /// Clusters in the extent's chain: all of a directory's, a file's size.
+    fn chain(&self, extent: &Extent) -> u32 {
+        match extent.content {
+            Node::Dir(_) => extent.clusters,
+            Node::File(slot) => {
+                let size = self.files[slot].size.load(Ordering::SeqCst);
+                (size.div_ceil(CLUSTER) as u32).clamp(1, extent.clusters)
+            }
+        }
     }
 
     fn reserved_sector(&self, sector: u64, out: &mut [u8]) {
@@ -288,8 +381,16 @@ impl VirtualFat {
                 1 => EOC,
                 _ if cluster >= self.total_clusters + 2 => 0,
                 _ => match self.extent(cluster as u32) {
-                    Some(e) if cluster as u32 + 1 == e.first + e.clusters => EOC,
-                    Some(_) => cluster as u32 + 1,
+                    Some(e) => {
+                        // A file's chain covers its size; its spare cluster
+                        // stays free in the FAT until a rewrite grows into it.
+                        let last = e.first + self.chain(e) - 1;
+                        match (cluster as u32).cmp(&last) {
+                            std::cmp::Ordering::Less => cluster as u32 + 1,
+                            std::cmp::Ordering::Equal => EOC,
+                            std::cmp::Ordering::Greater => 0,
+                        }
+                    }
                     None => 0,
                 },
             };
@@ -337,7 +438,9 @@ fn skipped(name: &str) -> bool {
         || matches!(
             name,
             ".DS_Store" | ".Spotlight-V100" | ".fseventsd" | ".Trashes" | ".TemporaryItems"
-                | "System Volume Information"
+                | "System Volume Information" | ".DocumentRevisions-V100" | ".journal"
+                | ".journal_info_block" | ".HFS+ Private Directory Data\r"
+                | ".HFS+ Private Directory Data"
         )
 }
 
@@ -348,7 +451,13 @@ impl Folder {
         let mut files = Vec::new();
         let mut pending = vec![(root.to_owned(), String::new())];
         while let Some((dir, prefix)) = pending.pop() {
-            let mut entries = std::fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+            // A folder this user cannot list holds nothing rekordbox wrote.
+            let listed = std::fs::read_dir(&dir).and_then(|dir| dir.collect::<io::Result<Vec<_>>>());
+            let mut entries = match listed {
+                Ok(entries) => entries,
+                Err(error) if prefix.is_empty() => return Err(error),
+                Err(_) => continue,
+            };
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -392,6 +501,10 @@ impl FileSource for Folder {
             open.insert(index, std::fs::File::open(&self.paths[index])?);
         }
         open[&index].read_exact_at(buf, offset)
+    }
+
+    fn reopen(&self, index: usize) {
+        self.open.lock().unwrap().remove(&index);
     }
 }
 
@@ -453,8 +566,10 @@ fn dir_entries(dirs: &[Dir], index: usize, files: &[Placed], label: &str) -> Vec
     out
 }
 
-fn render_dir(dirs: &[Dir], entries: Vec<Named>, files: &[Placed]) -> Vec<u8> {
+/// The directory's bytes, and where each file's short entry lies in them.
+fn render_dir(dirs: &[Dir], entries: Vec<Named>, files: &[Placed]) -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut bytes = vec![0; entries.len() * 32];
+    let mut offsets = Vec::new();
     for (i, named) in entries.iter().enumerate() {
         let entry = &mut bytes[i * 32..i * 32 + 32];
         if named.node.is_none() && named.short == [0; 11] {
@@ -468,7 +583,11 @@ fn render_dir(dirs: &[Dir], entries: Vec<Named>, files: &[Placed]) -> Vec<u8> {
                 let cluster = if dir == 0 { 0 } else { dirs[dir].cluster };
                 (ATTR_DIR, cluster, 0)
             }
-            Some(Node::File(slot)) => (ATTR_ARCHIVE, files[slot].first, files[slot].size as u32),
+            Some(Node::File(slot)) => {
+                offsets.push((slot, i * 32));
+                let size = files[slot].size.load(Ordering::SeqCst) as u32;
+                (ATTR_ARCHIVE, files[slot].first, size)
+            }
         };
         entry[11] = attr;
         entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
@@ -508,7 +627,11 @@ fn render_dir(dirs: &[Dir], entries: Vec<Named>, files: &[Placed]) -> Vec<u8> {
             }
         }
     }
-    bytes
+    (bytes, offsets)
+}
+
+fn missing(path: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("{path} is not on the volume"))
 }
 
 fn checksum(short: &[u8; 11]) -> u8 {
@@ -735,6 +858,39 @@ mod tests {
         assert_eq!(fat.file_count(), 1);
         let volume = Volume::new(fat).unwrap();
         assert_eq!(volume.read_file("a/B.BIN").unwrap(), pattern(10, 1));
+    }
+
+    #[test]
+    fn a_rewritten_analysis_file_takes_its_new_size_in_place() {
+        let dir = std::env::temp_dir().join(format!("vfat-resize-{}", std::process::id()));
+        let anlz = dir.join("PIONEER/USBANLZ/P001/0000ABCD");
+        std::fs::create_dir_all(&anlz).unwrap();
+        let path = anlz.join("ANLZ0000.DAT");
+        std::fs::write(&path, pattern(CLUSTER as usize - 10, 4)).unwrap();
+        std::fs::write(dir.join("after.bin"), pattern(1000, 5)).unwrap();
+        let (source, files) = Folder::scan(&dir).unwrap();
+        let fat = VirtualFat::new("STICK", &files, Box::new(source));
+        let name = "PIONEER/USBANLZ/P001/0000ABCD/ANLZ0000.DAT";
+        // One spare cluster: the file may grow to two.
+        assert_eq!(fat.capacity(name).unwrap(), 2 * CLUSTER);
+        let volume = Volume::new(fat).unwrap();
+        assert_eq!(volume.read_file(name).unwrap(), pattern(CLUSTER as usize - 10, 4));
+
+        // Replaced by a rename, as the bridge saves cues, and now larger.
+        let grown = pattern(CLUSTER as usize + 300, 6);
+        std::fs::write(anlz.join("new"), &grown).unwrap();
+        std::fs::rename(anlz.join("new"), &path).unwrap();
+        let fat = volume.into_device();
+        fat.resize(&name.to_lowercase(), grown.len() as u64).unwrap();
+        let volume = Volume::new(fat).unwrap();
+        assert_eq!(volume.read_file(name).unwrap(), grown);
+        assert_eq!(volume.read_file("after.bin").unwrap(), pattern(1000, 5));
+
+        let fat = volume.into_device();
+        let err = fat.resize(name, 2 * CLUSTER + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fat.resize("PIONEER/nothing.DAT", 1).unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -141,7 +141,7 @@ enum {
     READ_DATA = 1, READ_STATUS = 2,
     FIFO_TX = 0x20, FIFO_BVAL = 0x8000, FIFO_BCLR = 0x4000, FIFO_FRDY = 0x2000,
     FIFO_DTLN = 0x0FFF, FIFO_SEL_MASK = 0x002F,       /* ISEL and all of CURPIPE */
-    FIFO_MBW = 0x0C00, SELECT_SETTLE = 200, DRAIN_PACKETS = 16, CFIFO_SPIN = 100000, PIPE_SPIN = 10000,
+    FIFO_MBW = 0x0C00, SELECT_SETTLE = 200, DRAIN_PACKETS = 8, CFIFO_SPIN = 100000, PIPE_SPIN = 10000,
     EP0_SPIN = 100000,                          /* BEMP polls between packets */
     PID_BUF = 1, PID_STALL = 2, CCPL = 4, PIPE_ACLRM = 0x0200, PIPE_SQCLR = 0x0100, PIPE_BSTS = 0x8000,
     CFG_BULK = 0x4000, CFG_DBLB = 0x0200, CFG_TX = 0x0010, DVSQ_ADDRESS = 0x20,
@@ -352,23 +352,10 @@ static void cfifo_restore(u16 sel)
     select_settle();
 }
 
-/* After a buffer of the selected pipe is done the port moves to the pipe's
- * other buffer by itself; BSTS says whether that one is ready, FRDY follows. */
-static int next_buffer(unsigned pipe)
-{
-    unsigned i;
-
-    if (!(PIPECTR(pipe) & PIPE_BSTS))
-        return 0;
-    for (i = 0; i < PIPE_SPIN && !(CFIFOCTR & FIFO_FRDY); i++)
-        ;
-    return (CFIFOCTR & FIFO_FRDY) != 0;
-}
-
 static void link_receive(void)
 {
     u16 sel = CFIFOSEL;
-    unsigned n, packets = 0;
+    unsigned n;
 
     BRDYSTS = (u16)~(1u << OUT_PIPE);
     if (!cfifo_pipe(OUT_PIPE)) {
@@ -380,19 +367,19 @@ static void link_receive(void)
         cfifo_restore(sel);
         return;
     }
-    /* Every packet already here, behind one port switch: the host fills
-     * one buffer while this reads the other. */
-    do {
-        n = CFIFOCTR & FIFO_DTLN;
-        usbb_link_receives++;
-        while (n--) {
-            rx_acc = (rx_acc << 8) | CFIFO;
-            if (++rx_bytes == 4) {
-                rx_bytes = 0;
-                rx_word(rx_acc);
-            }
+    /* One packet per port switch, as up to 1.44. 1.45 read on into the
+     * pipe's other buffer behind the same switch, up to 16 packets, trusting
+     * BSTS and FRDY right after the buffer toggled; on the decks that build
+     * played with crackles, and 1.44 did not. */
+    n = CFIFOCTR & FIFO_DTLN;
+    usbb_link_receives++;
+    while (n--) {
+        rx_acc = (rx_acc << 8) | CFIFO;
+        if (++rx_bytes == 4) {
+            rx_bytes = 0;
+            rx_word(rx_acc);
         }
-    } while (++packets < DRAIN_PACKETS && next_buffer(OUT_PIPE));
+    }
     cfifo_restore(sel);
 }
 
@@ -422,12 +409,11 @@ static u32 in_left;
 static void in_next(void)
 {
     u16 sel = CFIFOSEL;
-    unsigned i, n, packets = 0;
+    unsigned i, n;
 
     if (!pipe_ready || (!header_due && !in_left))
         return;
-    if (cfifo_pipe(IN_PIPE)) do {
-        /* Up to both buffers: the host takes one while the other fills. */
+    if (cfifo_pipe(IN_PIPE)) {
         if (header_due) {
             header_due = 0;
             for (i = 0; i < HEADER_BYTES; i++)
@@ -442,7 +428,7 @@ static void in_next(void)
             if (n < BULK_PACKET)
                 CFIFOCTR = FIFO_BVAL;
         }
-    } while (++packets < 2 && (header_due || in_left) && next_buffer(IN_PIPE));
+    }
     cfifo_restore(sel);
 }
 
@@ -495,9 +481,14 @@ static void link_poll(void)
 {
     if (!pipe_ready)
         return;
+    unsigned n;
+
     link_guard();
-    /* link_receive() takes every packet already here, up to DRAIN_PACKETS. */
-    if ((BRDYSTS & (1u << OUT_PIPE)) || (PIPECTR(OUT_PIPE) & PIPE_BSTS))
+    /* The computer refills the OUT buffers within microseconds of a read:
+     * take what has already arrived instead of one packet per wake-up, each
+     * behind its own port switch. */
+    for (n = 0; n < DRAIN_PACKETS &&
+                ((BRDYSTS & (1u << OUT_PIPE)) || (PIPECTR(OUT_PIPE) & PIPE_BSTS)); n++)
         link_receive();
     if ((header_due || in_left) && (PIPECTR(IN_PIPE) & PIPE_BSTS))
         in_next();

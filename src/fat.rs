@@ -107,6 +107,11 @@ pub(crate) struct Volume<D: BlockDevice> {
 }
 
 impl<D: BlockDevice> Volume<D> {
+    #[cfg(test)]
+    pub(crate) fn into_device(self) -> D {
+        self.dev
+    }
+
     pub(crate) fn new(dev: D) -> io::Result<Self> {
         let mut boot = [0; SECTOR as usize];
         dev.read_at(0, &mut boot)?;

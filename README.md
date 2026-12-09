@@ -203,7 +203,7 @@ cargo build --locked --release
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-Connect each deck's rear USB-B port and press **USB+PC** on each. Plug FAT-formatted sticks with 512-byte sectors and a legacy rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) into the Mac. The current `usbb_link` firmware refreshes each deck's selector as macOS mounts or ejects sticks. With older drive-selector firmware, leave and reenter USB+PC mode to reload the list. The bridge can stay running either way.
+Connect each deck's rear USB-B port and press **USB+PC** on each. Plug sticks holding a legacy rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) into the Mac. FAT32 and FAT16 sticks with 512-byte sectors are read raw, which is what needs `sudo`. exFAT and Mac OS Extended (HFS+) sticks are read through their macOS mount point and served to the deck as a FAT32 volume built from their files; files of 4 GiB or more are left out. On every format, memory cues and History are saved to the stick. The current `usbb_link` firmware refreshes each deck's selector as macOS mounts or ejects sticks. With older drive-selector firmware, leave and reenter USB+PC mode to reload the list. The bridge can stay running either way.
 
 The deck mounts one source at a time. Return to the selector with **BACK** from the top-level rekordbox menu before ejecting the active stick. If the active stick disappears, the updated firmware returns to the selector; if it was playing, Browse reopens by itself once the next stick finishes mounting. Saving a memory cue or loop writes the track's ANLZ file on the stick through the macOS mount point; the bridge rechecks the disk's media ID and mount path before each write. Stop the bridge and eject the stick before removing it.
 

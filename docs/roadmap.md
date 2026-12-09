@@ -44,3 +44,5 @@ Start with one Ethernet-linked player and one USB-connected 850. Discover the pl
 Advertise a computer-hosted export to a LAN player. Then have the 850 follow a LAN master, lead through the bridge, and hand the role back.
 
 **Exit when** a LAN deck and a USB-connected 850 can use the computer export at the same time. In a separate mixed-deck timing run, both players agree on the master, maintain measured alignment, and recover when either player leaves. [LAN integration plan](../README.md#open-source-components-and-prior-work)
+
+**Status, 6 December 2026:** started. [What full integration needs](pro-dj-link-integration.md) lists the gaps found in prolink, dysentery and beat-link, and the order of work (5a–5f).

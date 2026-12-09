@@ -1099,6 +1099,21 @@ void quant_loops_loop_in(void)
     quant_loops_in_count++;
 }
 
+/* Pool 0x0C0E0D48 (FUN_0C0059D2) in the CUE-in-pause path (state 5, or
+ * state 3 with a VINYL hand on the jog): stock takes the cue from the same in
+ * sector word as LOOP IN, so the cue lands on the quantize point LOOP IN
+ * would use. */
+volatile u32 quant_loops_cue_count;      /* evidence: CUE points moved */
+
+void quant_loops_cue_in(void)
+{
+    u32 before = quant_loops_in_count;
+
+    quant_loops_loop_in();
+    if (quant_loops_in_count != before)
+        quant_loops_cue_count++;
+}
+
 /* Pools 0x0C0E0090 and 0x0C0E02C0 (audio_send_cmd) in the LOOP OUT path. */
 void quant_loops_loop_out(int cmd, int flag, u32 a3, int mode, int sector, int a6, int a7, int src)
 {

@@ -25,3 +25,14 @@ libc = "0.2"
 [[example]]
 name = "nfs_peer"
 required-features = ["lan"]
+
+[[example]]
+name = "lan_client"
+required-features = ["lan"]
+
+[[example]]
+name = "lan_master"
+required-features = ["lan"]
+
+[dev-dependencies]
+prolink-proto = { git = "https://github.com/usr-ein/prolink", rev = "ae895adc0a97fe2c791ed3bec0d5bcfd446b3fed" }
