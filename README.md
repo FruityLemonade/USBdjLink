@@ -1,6 +1,6 @@
 # USBdjLink
 
-The Rust app serves a computer-hosted rekordbox export to QEMU over NBD with `serve`, checks rear USB-B communication with `probe`, verifies a 512-byte export sector through USB-B with `read-sector`, and serves exports to the CDJ-850's USB+PC drive selector with `link` (emulator) or `link-usb` (USB cable). On macOS, `link-usb` can serve flash drives directly as they are plugged in.
+The Rust app serves a computer-hosted rekordbox export to QEMU over NBD with `serve`, checks rear USB-B communication with `probe`, verifies a 512-byte export sector through USB-B with `read-sector`, and serves exports to the CDJ-850's USB+PC drive selector with `link` (emulator) or `link-usb` (USB cable). The bridge builds for macOS, Linux and Windows. `link-usb` can serve flash drives directly as they are plugged in.
 
 ## Firmware patcher
 
@@ -208,6 +208,17 @@ Connect each deck's rear USB-B port and press **USB+PC** on each. Plug sticks ho
 The deck mounts one source at a time. Return to the selector with **BACK** from the top-level rekordbox menu before ejecting the active stick. If the active stick disappears, the updated firmware returns to the selector; if it was playing, Browse reopens by itself once the next stick finishes mounting. Saving a memory cue or loop writes the track's ANLZ file on the stick through the macOS mount point; the bridge rechecks the disk's media ID and mount path before each write. Stop the bridge and eject the stick before removing it.
 
 Add `--auto-usb` when combining automatic detection with explicit images, for example `sudo ./target/release/cdj850-bridge link-usb --auto-usb /tmp/cdj850-export.img`. Images and sticks share the eight-entry selector.
+
+### Run the bridge on Linux or Windows
+
+`cargo build --locked --release` builds the same commands on Linux and Windows. Two steps differ from macOS:
+
+- **Linux:** the deck needs a udev rule so the bridge can claim its link interface without root. Install [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) and replug the deck. The kernel configures the deck itself, and ALSA keeps its audio and MIDI interfaces.
+- **Windows:** interface 5 of the deck needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, pick the CDJ-850's interface 5 and install WinUSB. This is needed once per deck and USB port. Leave the other interfaces on their Windows drivers.
+
+With `link-usb` and no exports, or with `--auto-usb`, the bridge serves every mounted stick that holds `PIONEER/rekordbox/export.pdb`. On Linux that includes any mount of a block device on a USB bus. On Windows it includes any removable or fixed drive letter other than the system drive. The bridge checks for new sticks once a second. Every file system is read through its mount and served to the deck as a FAT32 volume built from its files, so no raw access or root is needed. Files of 4 GiB or more are left out. Memory cues and History are written through the mount. The bridge checks the device (Linux) or volume serial number (Windows) before each write.
+
+`--lan` works on both. On Windows, allow the bridge through the firewall when asked. A Windows build with LAN support needs [patches/0002](patches/0002-Build-on-Windows-Unix-only-volume-helpers-fall-back.patch) applied to prolink until the upstream crate builds on Windows. Without it, use `--no-default-features`. Neither platform has been run against a deck yet; CI only builds them and runs the tests.
 
 ### Browse a LAN player's stick
 

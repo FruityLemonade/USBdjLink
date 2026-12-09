@@ -31,10 +31,14 @@ mod metadata;
 mod nbd;
 mod pdb;
 mod phase;
+mod pio;
 mod usb;
 mod usbb;
 mod vfat;
 #[cfg(target_os = "macos")]
+mod volumes;
+#[cfg(not(target_os = "macos"))]
+#[path = "mounts.rs"]
 mod volumes;
 
 use std::io;

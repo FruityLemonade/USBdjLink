@@ -15,7 +15,7 @@ use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::FileExt;
+use crate::pio::FileAt;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -86,7 +86,6 @@ enum Backing {
     /// A stick the deck cannot read itself (exFAT, Mac OS Extended): its files
     /// are served as a synthesized FAT32 volume, and cues and History are
     /// written through the mount.
-    #[cfg(target_os = "macos")]
     Mounted {
         volume: crate::volumes::Volume,
         path: PathBuf,
@@ -179,10 +178,10 @@ impl Export {
         Ok(export)
     }
 
-    /// Serve a mounted exFAT or Mac OS Extended stick as a FAT32 volume.
+    /// Serve a mounted stick from its files as a FAT32 volume: on macOS one
+    /// the deck cannot read itself (exFAT, Mac OS Extended), elsewhere any.
     /// History pages are reserved before the files are listed, so the sizes
     /// the deck sees already include them.
-    #[cfg(target_os = "macos")]
     pub(crate) fn mounted(
         volume: crate::volumes::Volume,
         name: String,
@@ -255,7 +254,6 @@ impl Export {
     fn file_count(&self) -> usize {
         match &self.backing {
             Backing::Virtual(fat) => fat.file_count(),
-            #[cfg(target_os = "macos")]
             Backing::Mounted { fat, .. } => fat.file_count(),
             _ => 0,
         }
@@ -301,7 +299,6 @@ impl Export {
                 }
                 Err(error.unwrap())
             }
-            #[cfg(target_os = "macos")]
             Backing::Mounted { volume, path, fat } => {
                 volume.check()?;
                 let mut error = None;
@@ -381,7 +378,6 @@ impl Export {
                 &raw
             }
             Backing::Virtual(fat) => fat,
-            #[cfg(target_os = "macos")]
             Backing::Mounted { fat, .. } => fat,
         };
         let Some(overlay) = overlay else {
@@ -447,7 +443,6 @@ impl Export {
                 }
                 Ok(())
             }
-            #[cfg(target_os = "macos")]
             Backing::Mounted { volume, path, fat } => {
                 volume.check()?;
                 let target = path.join(&relative);
@@ -1177,9 +1172,7 @@ fn volume_changes(
         }
     }
     if auto_usb {
-        #[cfg(target_os = "macos")]
-        {
-            let usb = crate::volumes::watch()?;
+        let usb = crate::volumes::watch()?;
             std::thread::Builder::new()
                 .name("usb volumes".into())
                 .spawn(move || {
@@ -1198,12 +1191,6 @@ fn volume_changes(
                         }
                     }
                 })?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "automatic USB volume detection requires macOS",
-        ));
     }
     Ok(Some(changes))
 }
@@ -1798,10 +1785,9 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// Saves cues to a mounted exFAT or Mac OS Extended stick holding the
+    /// Saves cues to a mounted stick (exFAT or Mac OS Extended on macOS) holding the
     /// GRID128 test export, and reads them back as the deck would.
     /// `USBDJLINK_MOUNT=/path/to/mount cargo test -- --ignored mounted_stick`
-    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn mounted_stick_saves_cues_the_deck_reads_back() {

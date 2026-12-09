@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use crate::pio::FileAt;
 
 const SECTOR: u64 = 512;
 const MAX_CUES: u32 = 10;

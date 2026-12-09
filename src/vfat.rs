@@ -492,7 +492,7 @@ impl Folder {
 
 impl FileSource for Folder {
     fn read(&self, index: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        use std::os::unix::fs::FileExt;
+        use crate::pio::FileAt;
         let mut open = self.open.lock().unwrap();
         if !open.contains_key(&index) {
             if open.len() >= 64 {
