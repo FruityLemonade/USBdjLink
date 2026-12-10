@@ -26,6 +26,11 @@ given first and then with the '_' in front, so a mod names the C function
 `quant_snap` as 'payload:quant_snap'. Global names must be unique across
 every mod that can be built together: prefix them with the mod's name.
 
+Payload ceilings: a mod that needs the memory above its payload (hot_cues'
+snapshot cache) ships a const u32 named payload_ceiling_<mod> holding the
+highest address the payload may end at; check() fails the build when
+__payload_end passes any such word.
+
 Service-mode gates: for every PoolRedirect the built mod folders declare,
 the build adds a thunk `__gate_<symbol>` (generated SH-2A assembly, linked
 after every mod's code) and sigpatch points the pool word at it instead of
@@ -355,6 +360,17 @@ def check(blob, symbols, stack, limits=None):
     bss = blob[symbols['__bss_start'] - BASE:symbols['__bss_end'] - BASE]
     if any(bss):
         raise PayloadError('.bss is not zero in the image')
+    for name, addr in sorted(symbols.items()):
+        m = re.match(r'_{1,2}payload_ceiling_(.+)$', name)
+        if not m:
+            continue
+        at = addr - BASE
+        if at < 0 or at + 4 > len(blob):
+            raise PayloadError('%s at %#x lies outside the image %#x..%#x' % (name, addr, BASE, BASE + len(blob)))
+        ceiling = int.from_bytes(blob[at:at + 4], 'big')
+        if end > ceiling:
+            raise PayloadError('the payload ends at %#010x, %d bytes past %s\' ceiling %#010x (%s)'
+                               % (end, end - ceiling, m.group(1), ceiling, name))
     big = {f: n for f, n in stack.items() if n > limits.get(f, STACK_LIMIT)}
     if big:
         raise PayloadError('stack frames over %d bytes (or their mod\'s PAYLOAD_STACK_LIMITS): %s'
