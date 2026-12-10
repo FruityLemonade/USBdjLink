@@ -130,25 +130,33 @@ static u32 hc_buf[0x60];             /* FUN_0C0C12B2 output: count + 10 records 
 /* ---- Hot-cue PCM snapshot cache in unused high SDRAM ----
  *
  * payload.ld emits .bss as zeroes into the loadable binary, so the ~1.02 MB
- * snapshot buffer cannot live in .bss. Three 150-sector (2.0 s) forward slots
- * sit at HC_CACHE_BASE..HC_CACHE_END just below 0x0DF6FFFC, leaving >35 KB clear
- * above __payload_end even when all CDJ-850 payload mods (including flac) are
- * built together. Each slot stores 150 x 2352 B PCM followed by 150 x 16 B
+ * snapshot buffer cannot live in .bss. Three 144-sector (1.92 s) forward slots
+ * sit at HC_CACHE_BASE..HC_CACHE_END just below 0x0DF6FFFC. The payload must
+ * end at or below HC_CACHE_BASE: payloadbuild.check() enforces it through
+ * payload_ceiling_hot_cues, so a build whose mod set is too large fails
+ * instead of hc_cache_budget_ok() switching the cache off at run time. 144
+ * sectors, not 150, because 150 no longer fits below the full mod set's
+ * payload. Each slot stores 144 x 2352 B PCM followed by 144 x 16 B
  * ring metadata.
  */
 extern u8 _payload_end[];
 
 #define HC_CACHE_SLOTS       3u
-#define HC_CACHE_SECTORS     150u    /* 2.0 s forward snapshot per slot */
+#define HC_CACHE_SECTORS     144u    /* 1.92 s forward snapshot per slot (75 sectors/s) */
 #define HC_CACHE_MIN_SECTORS 26u     /* >25 ensures 120 + N > 145 in audio case 0x73 */
 #define HC_SECTOR_LONGWORDS  588u    /* 2352 B / 4 */
 #define HC_META_BYTES        16u
 #define HC_META_BASE         0x0C750C3Cu
-#define HC_SLOT_PCM_BYTES    (HC_CACHE_SECTORS * C850_PCM_SECTOR_BYTES) /* 352,800 B = 0x56220 */
-#define HC_SLOT_META_BYTES   (HC_CACHE_SECTORS * HC_META_BYTES)         /*   2,400 B = 0x00960 */
-#define HC_SLOT_STRIDE       (HC_SLOT_PCM_BYTES + HC_SLOT_META_BYTES)  /* 355,200 B = 0x56B80 */
+#define HC_SLOT_PCM_BYTES    (HC_CACHE_SECTORS * C850_PCM_SECTOR_BYTES) /* 338,688 B = 0x52B00 */
+#define HC_SLOT_META_BYTES   (HC_CACHE_SECTORS * HC_META_BYTES)         /*   2,304 B = 0x00900 */
+#define HC_SLOT_STRIDE       (HC_SLOT_PCM_BYTES + HC_SLOT_META_BYTES)  /* 340,992 B = 0x53400 */
 #define HC_CACHE_END         0x0DF6FFF0u
-#define HC_CACHE_BASE        (HC_CACHE_END - HC_CACHE_SLOTS * HC_SLOT_STRIDE) /* 0x0DE6BD70 */
+#define HC_CACHE_BASE        (HC_CACHE_END - HC_CACHE_SLOTS * HC_SLOT_STRIDE) /* 0x0DE763F0 */
+
+/* payloadbuild.check() refuses a payload whose __payload_end passes this word
+   (the snapshot cache would overlap the payload and hc_cache_budget_ok() would
+   switch it off at run time) */
+const u32 payload_ceiling_hot_cues __attribute__((used)) = HC_CACHE_BASE;
 
 #define HC_CACHE_EMPTY       0u
 #define HC_CACHE_PENDING     1u
