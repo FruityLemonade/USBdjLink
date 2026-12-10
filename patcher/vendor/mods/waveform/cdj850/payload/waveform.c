@@ -445,6 +445,22 @@ u32 waveform_tx_waveform(void)
 /* Per-ring-slot cached log amplitude level (0..31) keyed by (valid | track<<20 | frame). */
 static u8 wf_slot_level[C850_PCM_RING_SLOTS];
 static u32 wf_slot_key[C850_PCM_RING_SLOTS];
+/* Bumped by every invalidation (the decoder, on mp3ActTask, preempts the display
+ * task): a scan that overlapped one is not cached. */
+static volatile u32 wf_ring_gen;
+
+/* Pool 0x0C0C056C via the shared c850_pcm_write (common/c850_pcm.c) and the
+ * hot-cue cache restore: `count` ring slots from `slot` hold new audio. Stock's
+ * ring has one more slot (2400) than this table; it is never cached. */
+void waveform_ring_changed(u32 slot, u32 count)
+{
+    wf_ring_gen++;
+    for (; count != 0u; count--) {
+        if (slot < C850_PCM_RING_SLOTS)
+            wf_slot_key[slot] = 0u;
+        slot = (slot >= C850_PCM_RING_LAST_SLOT) ? 0u : slot + 1u;
+    }
+}
 
 /* 1.5 dB/step logarithmic thresholds from -46.5 dBFS (0x009B) to -3.0 dBFS (0x5A9F). */
 static const u16 wf_log32_thresh[30] = {
@@ -523,6 +539,7 @@ static u8 wf_scan_pcm_slot(u32 slot)
 static u8 wf_pcm_level_cached(u32 slot, u32 track, u32 frame)
 {
     u32 key = WF_SLOT_VALID_BIT | ((track & 0x7FFu) << 20) | (frame & 0xFFFFFu);
+    u32 gen = wf_ring_gen;
     u8 lvl;
 
     if (wf_slot_key[slot] == key)
@@ -531,6 +548,10 @@ static u8 wf_pcm_level_cached(u32 slot, u32 track, u32 frame)
     lvl = wf_scan_pcm_slot(slot);
     wf_slot_level[slot] = lvl;
     wf_slot_key[slot] = key;
+    /* checked after the store: an invalidation that lands between a check and
+     * the store would otherwise be overwritten by the stale key */
+    if (gen != wf_ring_gen)
+        wf_slot_key[slot] = 0u;
     return lvl;
 }
 
@@ -594,6 +615,12 @@ static u8 wf_anlz_frame_level(u32 frame, u32 track_len, int has_pwav)
 
 static void wf_adapt_reset(u8 source, s16 track)
 {
+    u32 i;
+
+    /* a new source or track: nothing cached before it may feed the adaptation */
+    wf_ring_gen++;
+    for (i = 0; i < C850_PCM_RING_SLOTS; i++)
+        wf_slot_key[i] = 0u;
     wf_adapt_source = source;
     wf_adapt_track = track;
     wf_adapt_ref = WF_REF_DEFAULT;

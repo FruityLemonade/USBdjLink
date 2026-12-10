@@ -23,6 +23,9 @@ ALWAYS_ON = (
     "tempo_wide",
     "loop_resize",
     "auto_standby",
+    "wav_swap_half",
+    "wav_one_pass",
+    "beat_jump",
 )
 SWITCHABLE = (
     "quant_loops",
@@ -53,6 +56,9 @@ ALWAYS_ON_LABELS = [
     "USB WIDE tempo (±100%)",
     "Loop resize (CUE/LOOP CALL ◀ / ▶ in a loop)",
     "Auto standby (20 / 40 / 60 / 120 min, set in UTILITY)",
+    "Faster USB WAV decode (byte-swaps only the decoded PCM)",
+    "USB WAV decode in one pass (experimental)",
+    "Beat Jump (prototype): BEAT SELECT + SEARCH ◀◀ / ▶▶ by the beat-loop size",
 ]
 SWITCHABLE_LABELS = [
     "Quantized loops (UTILITY: QUANTIZE, QUANTIZE SIZE + BEAT SELECT + LOOP IN)",

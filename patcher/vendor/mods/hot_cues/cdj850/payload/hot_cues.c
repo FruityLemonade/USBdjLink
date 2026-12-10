@@ -43,7 +43,8 @@
  *   hot_cues_beba0      0x0C0BE0CC (FUN_0C0BEBA0, mp3ActTask decode dispatch, gated),
  *   hot_cues_pcm_init   0x0C0BF818 (pcm_ring_set_sector) and
  *   hot_cues_pcm_write  0x0C0C056C (pcm_ring_write) in the decoder: run a tagged
- *                       job's decode into the SDRAM cue cache instead of the ring.
+ *                       job's decode into the SDRAM cue cache instead of the ring
+ *                       (called by the shared c850_pcm_write, common/c850_pcm.c).
  *
  * Integer only (no FPU here; the MAIN routines called use the FPU as they do
  * for stock). Key handling runs on playertask; the cache restore and the
@@ -472,7 +473,9 @@ static void hot_cues_key_filter(const u16 *k, const u16 *p, u16 *own)
         hc_toggle_mode();
         hot_cues_owned++;
     }
-    if ((p1 & HC_K1_BEATS) && hot_cues_mode() && C850_IS_USB_MODE == 1 && hc_ctx_current()) {
+    /* Not with BEAT SELECT held: BEAT SELECT + BEAT n is beat_jump's jump size. */
+    if ((p1 & HC_K1_BEATS) && !(k[0] & C850_K0_BEAT_SELECT) && hot_cues_mode() &&
+        C850_IS_USB_MODE == 1 && hc_ctx_current()) {
         own[1] |= p1 & HC_K1_BEATS;
         hot_cues_owned++;
         for (i = 0; i < 3; i++)
@@ -828,6 +831,7 @@ static int hc_try_cache_restore(int p2, u32 max, u32 pos, int p7)
               hc_cache_pcm(slot - 1u), n * C850_PCM_SECTOR_BYTES);
     HC_MEMCPY(HC_META_BASE + HC_PREFILL_SLOT * HC_META_BYTES,
               hc_cache_meta(slot - 1u), n * HC_META_BYTES);
+    c850_pcm_ring_changed(HC_PREFILL_SLOT, n);     /* the waveform's cached levels */
     hc_clear_ring_sentinels(0u, HC_PREFILL_SLOT);
     hc_clear_ring_sentinels(HC_PREFILL_SLOT + n, 32u);
     if (track_len != 0u && cont >= track_len && HC_PREFILL_SLOT + n < C850_PCM_RING_SLOTS)
@@ -1205,6 +1209,42 @@ static void hc_jump(u32 n, u32 rec, u32 st)
     /* Wait in hot_cues_tick until c850_cue_call_prev_next's seek settles, then auto-play. */
     hc_play = HC_PLAY_TRIES;
     hc_play_wait = 1;
+}
+
+/* Restart playback at `frame` through the CALL path, as a hot-cue jump out of
+ * the ring does (180-sector prefill, PLAY presses until it plays): beat_jump's
+ * fallback for a target the ring does not hold. A synthetic point cue (no
+ * slot, no cache) is the selection of the next cue_call_prev_next. Playing
+ * only. 1 = started, 0 = refused (nothing changed). */
+int hot_cues_goto(u32 frame)
+{
+    u32 k;
+
+    if (C850_PLAYER_STATE != C850_STATE_PLAYING || C850_IS_USB_MODE != 1 || hc_sel)
+        return 0;
+    for (k = 0; k < 9; k++)
+        hc_entry[k] = 0;
+    hc_entry[0] = 1u << 16;
+    hc_entry[1] = HC_TRACK_NO;
+    hc_entry[3] = frame;
+    hc_entry[5] = frame;
+    hc_restore_slot = 0;
+    hc_bg_abort();
+    hc_prefill_arm();
+    hc_sel = 1;
+    c850_cue_call_prev_next(1);
+    if (hc_sel) {                     /* the CALL path's gates said no */
+        hc_sel = 0;
+        hot_cues_failed++;
+        return 0;
+    }
+    hot_cues_jumps++;
+    hot_cues_last_slot = 0;
+    hot_cues_last_in = frame;
+    hot_cues_last_out = 0;
+    hc_play = HC_PLAY_TRIES;
+    hc_play_wait = 1;
+    return 1;
 }
 
 /* Write hot cue n (rec) through the stock ANLZ hot-cue setter. */

@@ -162,7 +162,13 @@ PoolRedirect = collections.namedtuple('PoolRedirect', 'what target fw_versions a
 #           routine calls it for the stock behaviour, and with a profile gate
 #           the jump goes to the payload's gate __gate_<routine>, which jumps
 #           to it in the service modes (payloadbuild.py).
-EntryRedirect = collections.namedtuple('EntryRedirect', 'what target fw_versions anchor old routine stock')
+# pcrel     ((index, value), ...): halfwords of `old` that are a
+#           mov.l @(disp,pc),Rn loading `value` from a literal outside `old`
+#           (default none). The moved entry loads the same value from a
+#           literal of its own; the redirect is refused unless the stock
+#           literal holds `value`, and it is never written.
+EntryRedirect = collections.namedtuple('EntryRedirect', 'what target fw_versions anchor old routine stock pcrel',
+                                       defaults=((),))
 
 
 def stock_symbol(entry):
@@ -891,10 +897,16 @@ def patch_entries(profile, data, entries, names, payload, tag, report, spans):
             skip('the jump at %#x takes %d bytes, old has %d' % (at, len(code), len(e.old)))
             continue
         ops = struct.unpack(profile.byteorder + '%dH' % (len(e.old) // 2), e.old)
-        moved = [op for op in ops if op & 0xF000 in (0x9000, 0xA000, 0xB000, 0xD000)   # pc-relative, bra, bsr
+        try:
+            pcrel = entry_pcrel(img, e, off)
+        except NotApplied as ex:
+            skip(str(ex))
+            continue
+        moved = [op for k, op in enumerate(ops) if k not in pcrel and (
+                 op & 0xF000 in (0x9000, 0xA000, 0xB000, 0xD000)                     # pc-relative, bra, bsr
                  or op & 0xF900 == 0x8900 or op & 0xFF00 == 0xC700                    # bt/bf, mova
                  or op & 0xF0DF == 0x0003 or op & 0xF0FF in (0x400B, 0x402B, 0x404B)    # braf/bsrf, jsr, jmp, jsr/n
-                 or op in (0x000B, 0x002B, 0x006B) or op & 0xF0FF == 0x007B]          # rts, rte, rts/n, rtv/n
+                 or op in (0x000B, 0x002B, 0x006B) or op & 0xF0FF == 0x007B)]         # rts, rte, rts/n, rtv/n
         if moved:
             skip('old holds %s, which cannot run elsewhere' % ', '.join('%#06x' % op for op in moved))
             continue
@@ -915,6 +927,26 @@ def patch_entries(profile, data, entries, names, payload, tag, report, spans):
         report[name] = ('applied', '')
         print('%s: %s: entry %#x jumps to %#x' % (tag, e.what, at, new))
     return bytes(img.d)
+
+
+def entry_pcrel(img, e, off):
+    """The indexes of `e.pcrel` after checking each against the image: the
+    halfword of `old` is a mov.l @(disp,pc), and the literal it loads lies
+    outside the `old` bytes at `off` and holds the declared value."""
+    out = set()
+    for k, value in e.pcrel:
+        if not 0 <= 2 * k < len(e.old):
+            raise NotApplied('pcrel index %d is outside old' % k)
+        op = struct.unpack_from(img.p.byteorder + 'H', e.old, 2 * k)[0]
+        if not is_pcrel_load(op):
+            raise NotApplied('old[%d] = %#06x is not a mov.l @(disp,pc)' % (k, op))
+        lit = img.off_of((img.addr_of(off + 2 * k) & ~3) + 4 + (op & 0xFF) * 4)
+        if off - 4 < lit < off + len(e.old):
+            raise NotApplied('the literal of old[%d] lies in the replaced bytes' % k)
+        if img.u32(lit) != value:
+            raise NotApplied('the literal of old[%d] holds %#x, not %#x' % (k, img.u32(lit), value))
+        out.add(k)
+    return out
 
 
 def patch_images(data, images, names, tag, report, spans, env=None):

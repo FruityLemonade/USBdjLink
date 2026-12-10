@@ -38,7 +38,7 @@ outside the boot-critical closure (mods/bootcrit.py; tests/test_cdj850_hot_cues.
 """
 from sigpatch import Anchor, Mod, PoolRedirect
 
-PAYLOAD_COMMON = ('c850_ui',)
+PAYLOAD_COMMON = ('c850_ui', 'c850_pcm')
 
 # Tail of display_stage_bpm, as in mods/bpm999/cdj850/patch.py.
 BPM_SITE = dict(
@@ -129,7 +129,7 @@ MODS = {
     'hot_cues_pcm_write': _redirect(
         'hot cues: divert background decoded PCM and metadata into SDRAM cue slot',
         [0x8B23, 0x64C3, 0xD29C, 0x420B, 0x65D3, 0xD69C], 2,
-        0x0C0EFB9A, 'hot_cues_pcm_write'),
+        0x0C0EFB9A, 'c850_pcm_write'),
     'hot_cues_flash': Mod(
         what='hot cues: HOT CUE ON / OFF on the display after a toggle',
         target='main',

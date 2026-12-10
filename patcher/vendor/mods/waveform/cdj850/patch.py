@@ -11,7 +11,7 @@ payload/waveform.c.
 """
 from sigpatch import Anchor, Mod, PoolRedirect
 
-PAYLOAD_COMMON = ('c850_ui',)
+PAYLOAD_COMMON = ('c850_ui', 'c850_pcm')
 
 # Tail of display_stage_bpm, as in mods/bpm999/cdj850/patch.py.
 BPM_SITE = dict(
@@ -95,4 +95,11 @@ MODS = {
                       index=2, literal=True),
         old=0x0C0642CC, routine='payload:waveform_cue_column',
     ),
+    # 0x0C0C02F8: bf 0xc0c033e; mov r12,r4; mov.l @(0x0C0C056C),r2; jsr @r2; mov r13,r5
+    # -- pcm_ring_write in FUN_0C0C02D4; shared with hot_cues (c850_pcm_write).
+    'waveform_pcm_write': PoolRedirect(
+        what='Waveform: drop the cached levels of every ring slot the decoder writes (shared c850_pcm)',
+        target='main', fw_versions=('1.13',),
+        anchor=Anchor(sig=[0x8B23, 0x64C3, 0xD29C, 0x420B, 0x65D3, 0xD69C], index=2, literal=True),
+        old=0x0C0EFB9A, routine='payload:c850_pcm_write'),
 }

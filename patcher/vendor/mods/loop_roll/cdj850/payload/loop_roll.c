@@ -111,6 +111,12 @@ static const c850_ui_utility_item lr_utility_item = {
 };
 C850_UI_UTILITY_ITEM(lr_utility_item);
 
+/* 1 while a loop roll owns the loop (beat_jump's Loop Move refuses then). */
+int loop_roll_busy(void)
+{
+    return lr_phase != LR_IDLE;
+}
+
 /* Pool 0x0C063124 (display_stage_jog_flags, 0x0C064D10): flash the jogwheel
  * VINYL indicator (bits 0x18 of S[1] and S[0xF]) while slip mode is active. */
 int loop_roll_jog_flags(void)
@@ -281,8 +287,9 @@ static void loop_roll_key_filter(const u16 *k, const u16 *p, u16 *own)
     }
     if (lr_phase == LR_IDLE) {
         int hc_active = c850_ui_hot_cues_active();
+        /* Not with BEAT SELECT held: BEAT SELECT + BEAT n is beat_jump's jump size. */
         if (lr_mode && slip_phase == SLIP_IDLE && (p[1] & LR_BEATS) && !hc_active &&
-            C850_IS_USB_MODE == 1 && C850_PLAYER_STATE == C850_STATE_PLAYING) {
+            !(k[0] & C850_K0_BEAT_SELECT) && C850_IS_USB_MODE == 1 && C850_PLAYER_STATE == C850_STATE_PLAYING) {
             lr_counting = 0;
             lr_phase = LR_ROLL;      /* the stock handler makes the loop from this press */
             loop_roll_rolls++;

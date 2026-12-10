@@ -186,7 +186,10 @@ static inline s32 c850_effective_pitch(void)
 #define C850_RING_READ_INDEX    C850_U16(0x0C7F645C)
 #define C850_RING_WRITE_INDEX   C850_U16(0x0C7F645E)
 #define C850_PCM_RING_BASE      0x0C1E8E5Cu          /* 2400 x 0x930 B stereo 16-bit BE PCM */
-#define C850_PCM_RING_SLOTS     2400u
+#define C850_PCM_RING_SLOTS     2400u                /* logical ring: indices, sector table and the IRQ7 feeder are mod 2400 */
+#define C850_PCM_RING_LAST_SLOT 2400u                /* pcm_ring_write wraps to 0 only after slot 2400 (0x961 slots) */
+#define C850_PCM_WRITE_SLOT     C850_U16(0x0CE6DB94) /* slot pcm_ring_write fills next */
+#define C850_PCM_WRITE_POS      C850_U32(0x0CE6DB90) /* frames of it already filled (0..587) */
 #define C850_PCM_SECTOR_BYTES   0x930u               /* 2352 B = 588 stereo 16-bit frames */
 #define C850_PCM_READ_PTR       C850_U32(0x0C7F6470) /* next block the IRQ7 feeder plays */
 #define C850_PCM_BLOCK_BYTES    0x150u               /* one DSPDREQ: 84 stereo samples, 1.9 ms */
@@ -202,6 +205,7 @@ int c850_loop_out_isr(int sector, u32 out, int z);
 int c850_resize_req(u32 frame, int z);
 u32 c850_read_pos(void);               /* block the read pointer names (frame * 7 + block) */
 int c850_ring_jump(u32 pos_block);     /* 1 = read pointer moved there (in the ring) */
+void c850_pcm_ring_changed(u32 slot, u32 count); /* c850_pcm.c: `count` ring slots from `slot` were refilled */
 
 /* ---- Waveform staging & ANLZ buffers (section 5, FUN_0C066402, FUN_0C0C2402) ---- */
 #define C850_WAVEFORM_SEQUENCE  C850_U8(0x0C9D1184)  /* 0x70 byte 1 sequence */
