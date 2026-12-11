@@ -6,20 +6,28 @@
 //! (`0xc0`/`0x5b`, 64 bytes), which also tells it the endpoints. The deck's block
 //! driver then sends one NBD request at a time on bulk IN, a 28-byte packet followed
 //! by a write's data, and the app sends the NBD simple reply, with a read's data, to
-//! bulk OUT. Writes go to an in-memory overlay, so the export file is never changed.
+//! bulk OUT. Ordinary writes go to an in-memory overlay. The shared memory-cue
+//! ANLZ write and the set's History rows in `export.pdb` are the exceptions: the
+//! bridge writes those on the source.
 //!
 //! Two transports carry it: the emulator's UDP relay, and a real USB cable (nusb).
 use std::collections::{hash_map::RandomState, BTreeMap, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::io::{self, ErrorKind, Write};
+use crate::pio::FileAt;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::anlz;
+use crate::fat::{self, FileDevice};
+use crate::metadata::{self, Metadata, RECORD_HISTORY, TAG_ADD, TAG_REMOVE};
+use crate::pdb::{self, PdbFile};
+use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
 use crate::usbb::{listen, Relay};
+use crate::vfat::{self, VirtualFat};
 
 const SECTOR: u64 = 512;
 const REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -27,8 +35,13 @@ const REPLY_MAGIC: u32 = 0x6744_6698;
 const CMD_READ: u16 = 0;
 const CMD_WRITE: u16 = 1;
 const CMD_LIST: u16 = 2;
+const CMD_METADATA: u16 = 3;
 const HELLO: [u8; 8] = [0xc0, 0x5b, 0, 0, 0, 0, 64, 0];
 const HELLO_MAGIC: &[u8; 4] = b"UDJL";
+const PHASE_CAPABILITY: u8 = 1;
+pub(crate) const TEMPO_SYNC_CAPABILITY: u8 = 2;
+pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
+pub(crate) const PERSIST_CAPABILITY: u8 = 8;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
@@ -37,6 +50,7 @@ const DRIVE_BYTES: usize = 4 + NAME_UNITS * 2;
 const LIST_BYTES: usize = 4 + MAX_DRIVES * DRIVE_BYTES;
 const COMPUTER_DRIVE: u8 = 1;
 const LIVE_LIST: u16 = 1;
+const SHARED_METADATA: u8 = 2;
 const MAX_TRANSFER: u32 = u16::MAX as u32 * SECTOR as u32;
 const EIO: u32 = 5;
 /// Longest pause inside a write's data before the request is asked for again.
@@ -50,17 +64,47 @@ pub(crate) struct Export {
     /// Byte offset of the FAT partition in the image.
     base: u64,
     sectors: u64,
+    metadata: Mutex<Metadata>,
+    /// The folder behind the volume, when there is one: a served folder or a
+    /// stick's mount point. Only these can be offered to LAN players.
+    root: Option<PathBuf>,
 }
 
 enum Backing {
-    Image(File),
+    Image {
+        file: File,
+        path: PathBuf,
+        writable: bool,
+    },
     #[cfg(target_os = "macos")]
-    Usb(crate::volumes::Volume),
+    Usb {
+        volume: crate::volumes::Volume,
+        path: PathBuf,
+    },
+    /// A FAT32 volume synthesized from files (a folder, or a LAN player's stick).
+    Virtual(VirtualFat),
+    /// A stick the deck cannot read itself (exFAT, Mac OS Extended): its files
+    /// are served as a synthesized FAT32 volume, and cues and History are
+    /// written through the mount.
+    Mounted {
+        volume: crate::volumes::Volume,
+        path: PathBuf,
+        fat: VirtualFat,
+    },
 }
 
 impl Export {
     fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
-        let file = File::open(path)?;
+        if path.is_dir() {
+            return Self::folder(path, name);
+        }
+        let (file, writable) = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => (file, true),
+            Err(error) => match File::open(path) {
+                Ok(file) => (file, false),
+                Err(_) => return Err(error),
+            },
+        };
         let len = file.metadata()?.len();
         let mut sector0 = [0; SECTOR as usize];
         file.read_exact_at(&mut sector0, 0)?;
@@ -85,12 +129,27 @@ impl Export {
             (len - base) / SECTOR,
             path.display()
         );
-        Ok(Self {
+        if !writable {
+            eprintln!(
+                "Serving {name}: source is read-only; cue edits and History stay in bridge memory"
+            );
+        }
+        let export = Self {
             name,
-            backing: Backing::Image(file),
+            backing: Backing::Image {
+                file,
+                path: path.to_owned(),
+                writable,
+            },
             base,
             sectors: (len - base) / SECTOR,
-        })
+            metadata: Mutex::default(),
+            root: None,
+        };
+        if writable {
+            export.reserve_history();
+        }
+        Ok(export)
     }
 
     #[cfg(target_os = "macos")]
@@ -106,27 +165,223 @@ impl Export {
                 "expected a 512-byte-sector FAT volume",
             ));
         }
-        Ok(Self {
+        let path = volume.path.clone();
+        let export = Self {
             name,
-            backing: Backing::Usb(volume),
+            root: Some(path.clone()),
+            backing: Backing::Usb { volume, path },
             base: 0,
             sectors: size / SECTOR,
+            metadata: Mutex::default(),
+        };
+        export.reserve_history();
+        Ok(export)
+    }
+
+    /// Serve a mounted stick from its files as a FAT32 volume: on macOS one
+    /// the deck cannot read itself (exFAT, Mac OS Extended), elsewhere any.
+    /// History pages are reserved before the files are listed, so the sizes
+    /// the deck sees already include them.
+    pub(crate) fn mounted(
+        volume: crate::volumes::Volume,
+        name: String,
+        kind: &str,
+    ) -> io::Result<Self> {
+        let path = volume.path.clone();
+        volume.check()?;
+        let reserved = PDB_PATHS.iter().find_map(|relative| {
+            let mut file = OpenOptions::new().read(true).write(true).open(path.join(relative)).ok()?;
+            Some(pdb::reserve(&mut file))
+        });
+        match reserved {
+            Some(Ok(true)) => println!("{name}: reserved export.pdb pages for the set's History"),
+            Some(Ok(false)) => {}
+            Some(Err(error)) => eprintln!("{name}: History will not be saved: {error}"),
+            None => eprintln!("{name}: History will not be saved: export.pdb is not writable"),
+        }
+        let (source, files) = vfat::Folder::scan(&path)?;
+        let fat = VirtualFat::new(&path_label(&path), &files, Box::new(source));
+        println!("Serving {name}: {} files of a {kind} stick as FAT32", fat.file_count());
+        Ok(Self {
+            name,
+            base: 0,
+            sectors: fat.sectors(),
+            root: Some(path.clone()),
+            backing: Backing::Mounted { volume, path, fat },
+            metadata: Mutex::default(),
         })
+    }
+
+    /// Serve a folder holding an export as a read-only FAT32 volume.
+    fn folder(path: &Path, name: Option<&str>) -> io::Result<Self> {
+        let (source, files) = vfat::Folder::scan(path)?;
+        let name = name.map(str::to_owned).unwrap_or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("FOLDER")
+                .to_owned()
+        });
+        if !files.iter().any(|file| {
+            PDB_PATHS
+                .iter()
+                .any(|pdb| file.path[1..].eq_ignore_ascii_case(pdb))
+        }) {
+            eprintln!("Serving {name}: {} has no rekordbox export.pdb", path.display());
+        }
+        let mut export =
+            Self::synthesized(name, VirtualFat::new(&path_label(path), &files, Box::new(source)));
+        export.root = Some(path.to_owned());
+        println!(
+            "Serving {}: {} files of {} as a read-only volume",
+            export.name,
+            export.file_count(),
+            path.display()
+        );
+        Ok(export)
+    }
+
+    pub(crate) fn synthesized(name: String, fat: VirtualFat) -> Self {
+        Self {
+            name,
+            base: 0,
+            sectors: fat.sectors(),
+            backing: Backing::Virtual(fat),
+            metadata: Mutex::default(),
+            root: None,
+        }
+    }
+
+    fn file_count(&self) -> usize {
+        match &self.backing {
+            Backing::Virtual(fat) => fat.file_count(),
+            Backing::Mounted { fat, .. } => fat.file_count(),
+            _ => 0,
+        }
+    }
+
+    /// Run `edit` on the export's rekordbox database, written in place.
+    fn with_pdb<T>(&self, edit: impl FnOnce(&mut dyn PdbFile) -> io::Result<T>) -> io::Result<T> {
+        match &self.backing {
+            Backing::Image {
+                path: image,
+                writable: true,
+                ..
+            } => {
+                let file = OpenOptions::new().read(true).write(true).open(image)?;
+                let device = FileDevice::new(file, self.base, self.sectors * SECTOR)?;
+                let volume = fat::Volume::new(device)?;
+                let mut error = None;
+                for path in PDB_PATHS {
+                    match volume.open_pdb(path) {
+                        Ok(file) => return edit(&mut ImagePdb { volume, file }),
+                        Err(e) => error = Some(e),
+                    }
+                }
+                Err(error.unwrap())
+            }
+            Backing::Image {
+                writable: false, ..
+            }
+            | Backing::Virtual(_) => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "source is read-only",
+            )),
+            #[cfg(target_os = "macos")]
+            Backing::Usb { volume, path } => {
+                volume.check()?;
+                let mut error = None;
+                for relative in PDB_PATHS {
+                    // Never create or truncate: pages are written in place.
+                    match OpenOptions::new().read(true).write(true).open(path.join(relative)) {
+                        Ok(mut file) => return edit(&mut file),
+                        Err(e) => error = Some(e),
+                    }
+                }
+                Err(error.unwrap())
+            }
+            Backing::Mounted { volume, path, fat } => {
+                volume.check()?;
+                let mut error = None;
+                for relative in PDB_PATHS {
+                    match OpenOptions::new().read(true).write(true).open(path.join(relative)) {
+                        Ok(mut file) => {
+                            let before = file.metadata()?.len();
+                            let result = edit(&mut file);
+                            // Pages were reserved before the deck saw the
+                            // file; a later growth must still fit its clusters.
+                            let after = file.metadata()?.len();
+                            if after != before {
+                                fat.resize(relative, after)?;
+                            }
+                            return result;
+                        }
+                        Err(e) => error = Some(e),
+                    }
+                }
+                Err(error.unwrap())
+            }
+        }
+    }
+
+    /// Grow `export.pdb` before any deck mounts it, so History pages already
+    /// lie inside the file and later writes never move a FAT cluster.
+    fn reserve_history(&self) {
+        match self.with_pdb(|file| pdb::reserve(file)) {
+            Ok(true) => println!("{}: reserved export.pdb pages for the set's History", self.name),
+            Ok(false) => {}
+            Err(error) => eprintln!("{}: History will not be saved: {error}", self.name),
+        }
+    }
+
+    /// Append the plays not yet saved to this bridge run's History playlist.
+    pub(crate) fn save_history(&self, metadata: &mut Metadata, player: &str) {
+        if metadata.history_saved >= metadata.history.len() {
+            return;
+        }
+        let pending = metadata.history[metadata.history_saved..].to_vec();
+        let mut session = metadata.history_session.clone();
+        match self.with_pdb(|file| pdb::append_history(file, &mut session, &pending)) {
+            Ok(()) => {
+                metadata.history_saved = metadata.history.len();
+                metadata.history_reported = false;
+                if let Some((_, playlist)) = &session.playlist {
+                    println!(
+                        "{}: {playlist} entry {} is track {} from {player}",
+                        self.name,
+                        session.entries,
+                        pending.last().unwrap()
+                    );
+                }
+                metadata.history_session = session;
+            }
+            Err(error) => {
+                if !metadata.history_reported {
+                    eprintln!(
+                        "{}: cannot save History to export.pdb: {error}; \
+                         the set's History stays in bridge memory",
+                        self.name
+                    );
+                    metadata.history_reported = true;
+                }
+            }
+        }
     }
 
     fn read(&self, sector: u64, buf: &mut [u8], overlay: Option<&Overlay>) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let raw;
-        let file = match &self.backing {
-            Backing::Image(file) => file,
+        let file: &dyn fat::BlockDevice = match &self.backing {
+            Backing::Image { file, .. } => file,
             #[cfg(target_os = "macos")]
-            Backing::Usb(volume) => {
+            Backing::Usb { volume, .. } => {
                 raw = volume.open()?;
                 &raw
             }
+            Backing::Virtual(fat) => fat,
+            Backing::Mounted { fat, .. } => fat,
         };
         let Some(overlay) = overlay else {
-            return file.read_exact_at(buf, self.base + sector * SECTOR);
+            return file.read_at(self.base + sector * SECTOR, buf);
         };
         let width = SECTOR as usize;
         let mut start = 0;
@@ -135,22 +390,188 @@ impl Export {
                 continue;
             };
             if start < i {
-                file.read_exact_at(
-                    &mut buf[start * width..i * width],
+                file.read_at(
                     self.base + (sector + start as u64) * SECTOR,
+                    &mut buf[start * width..i * width],
                 )?;
             }
             buf[i * width..(i + 1) * width].copy_from_slice(data);
             start = i + 1;
         }
         if start * width < buf.len() {
-            file.read_exact_at(
-                &mut buf[start * width..],
+            file.read_at(
                 self.base + (sector + start as u64) * SECTOR,
+                &mut buf[start * width..],
             )?;
         }
         Ok(())
     }
+
+    pub(crate) fn write_cues(&self, path: &str, cues: &[[u32; 7]]) -> io::Result<()> {
+        let relative = fat::relative_path(path)?;
+        match &self.backing {
+            Backing::Image {
+                path: image,
+                writable: true,
+                ..
+            } => {
+                let file = OpenOptions::new().read(true).write(true).open(image)?;
+                let device = FileDevice::new(file, self.base, self.sectors * SECTOR)?;
+                let volume = fat::Volume::new(device)?;
+                let current = volume.read_file(&relative)?;
+                let next = anlz::rewrite_memory_cues(&current, cues)?;
+                if next != current {
+                    volume.write_file(&relative, &next)?;
+                }
+                Ok(())
+            }
+            Backing::Image {
+                writable: false, ..
+            }
+            | Backing::Virtual(_) => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "source is read-only",
+            )),
+            #[cfg(target_os = "macos")]
+            Backing::Usb { volume, path } => {
+                volume.check()?;
+                let target = path.join(&relative);
+                let current = std::fs::read(&target)?;
+                let next = anlz::rewrite_memory_cues(&current, cues)?;
+                if next != current {
+                    write_mount(&target, &next)?;
+                }
+                Ok(())
+            }
+            Backing::Mounted { volume, path, fat } => {
+                volume.check()?;
+                let target = path.join(&relative);
+                let current = std::fs::read(&target)?;
+                let next = anlz::rewrite_memory_cues(&current, cues)?;
+                if next != current {
+                    if next.len() as u64 > fat.capacity(&relative)? {
+                        return Err(io::Error::new(
+                            ErrorKind::StorageFull,
+                            "the new cues do not fit the file's room on the served volume",
+                        ));
+                    }
+                    write_mount(&target, &next)?;
+                    fat.resize(&relative, next.len() as u64)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending(&self, metadata: &mut Metadata, name: &str) {
+        let Some((track, path)) = metadata.pending.clone() else {
+            return;
+        };
+        let cues = metadata.cue_list(track);
+        match self.write_cues(&path, &cues) {
+            Ok(()) => {
+                metadata.pending = None;
+                metadata.pending_reported = false;
+            }
+            Err(error) => {
+                if !metadata.pending_reported {
+                    eprintln!("{name}: cannot save cues to {path}: {error}");
+                    metadata.pending_reported = true;
+                }
+            }
+        }
+    }
+}
+
+const PDB_PATHS: [&str; 2] = ["PIONEER/rekordbox/export.pdb", ".PIONEER/rekordbox/export.pdb"];
+
+fn path_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_uppercase()
+}
+
+/// A plain file read as a block device, for [`Export::read`].
+impl fat::BlockDevice for File {
+    fn len(&self) -> u64 {
+        self.metadata().map_or(0, |meta| meta.len())
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.write_all_at(buf, offset)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+struct ImagePdb {
+    volume: fat::Volume<FileDevice>,
+    file: fat::FatFile,
+}
+
+impl PdbFile for ImagePdb {
+    fn len(&self) -> u64 {
+        self.file.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.volume.read_file_at(&self.file, offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.volume.write_file_at(&self.file, offset, data)
+    }
+    fn extend(&mut self, len: u64) -> io::Result<()> {
+        self.volume.extend_file(&mut self.file, len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.volume.sync()
+    }
+}
+
+impl PdbFile for File {
+    fn len(&self) -> u64 {
+        self.metadata().map_or(0, |metadata| metadata.len())
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.write_all_at(data, offset)
+    }
+    fn extend(&mut self, len: u64) -> io::Result<()> {
+        self.set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+fn write_mount(target: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "ANLZ path has no parent"))?;
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ANLZ0000.DAT");
+    let temp = parent.join(format!(".{name}.{}.usbdjlink-tmp", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, target)?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 fn label_text(bytes: &[u8]) -> Option<String> {
@@ -256,7 +677,7 @@ impl Drives {
     fn remove(&mut self, device: &str) {
         if let Some(id) = self.volumes.remove(device) {
             if let Some(export) = self.exports.remove(&id) {
-                println!("USB volume removed: {} ({device})", export.name);
+                println!("Drive removed: {} ({device})", export.name);
             }
         }
     }
@@ -269,11 +690,11 @@ impl Drives {
                     self.remove(&device);
                     // A stale deck request must never reach a different stick.
                     let Some(id) = self.next_id else {
-                        eprintln!("USB volume {device}: bridge session ran out of source IDs");
+                        eprintln!("Drive {device}: bridge session ran out of source IDs");
                         continue;
                     };
                     self.next_id = id.checked_add(1);
-                    println!("USB volume available: {} ({device})", export.name);
+                    println!("Drive available: {} ({device})", export.name);
                     self.volumes.insert(device, id);
                     self.exports.insert(id, Arc::new(export));
                 }
@@ -284,7 +705,7 @@ impl Drives {
                     for (_, id) in self.volumes.drain() {
                         self.exports.remove(&id);
                     }
-                    eprintln!("USB volume detection stopped");
+                    eprintln!("Drive detection stopped");
                 }
             }
         }
@@ -293,7 +714,7 @@ impl Drives {
 
 fn catalogue(drives: &Drives, extended: bool) -> [u8; LIST_BYTES] {
     let mut list = [0; LIST_BYTES];
-    list[1] = if drives.live { LIVE_LIST as u8 } else { 0 };
+    list[1] = SHARED_METADATA | if drives.live { LIVE_LIST as u8 } else { 0 };
     let visible = drives
         .exports
         .iter()
@@ -355,6 +776,10 @@ pub(crate) trait Transport {
     fn reset(&self) -> io::Result<()>;
     /// A control IN request on EP0.
     fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>>;
+    /// One phase sample, with a shorter deadline on the physical USB bus.
+    fn phase_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_in(setup, Instant::now() + Duration::from_millis(30))
+    }
     /// After the hello: take bulk IN packets from now on.
     fn start(&self, endpoints: &Endpoints) -> io::Result<()>;
     /// The next bulk IN packet.
@@ -375,7 +800,20 @@ impl Transport for Relay<'_> {
     }
 
     fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>> {
-        self.control(setup, &[], deadline)
+        self.control_matching(setup, &[], deadline, |data| {
+            !phase::is_reply(data) && (setup[1] != HELLO[1] || !data.starts_with(b"UDJS"))
+        })
+    }
+
+    fn phase_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        // QEMU schedules each stage in guest time. A slow guest can return the
+        // previous request after the bridge has already sent the next one.
+        self.control_matching(
+            setup,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            |data| phase::matches_reply(setup, data),
+        )
     }
 
     fn start(&self, endpoints: &Endpoints) -> io::Result<()> {
@@ -458,6 +896,8 @@ struct Player<'a> {
     name: &'a str,
     hello_setup: [u8; 8],
     overlays: HashMap<u16, Overlay>,
+    last_metadata_edit: u32,
+    persist_cap: bool,
     stats: Stats,
     reported: Instant,
 }
@@ -473,6 +913,8 @@ impl<'a> Player<'a> {
             name,
             hello_setup,
             overlays: HashMap::new(),
+            last_metadata_edit: 0,
+            persist_cap: false,
             stats: Stats::default(),
             reported: Instant::now(),
         }
@@ -511,7 +953,7 @@ fn serve_request(
     let stats = &mut player.stats;
     let name = player.name;
     let mut write_data = Vec::new();
-    if request.kind == CMD_WRITE {
+    if request.kind == CMD_WRITE || request.kind == CMD_METADATA {
         // Consume the payload even for invalid writes. The shared catalogue is
         // only consulted once all packets arrive, so ejections can proceed.
         write_data.reserve_exact(request.length as usize);
@@ -569,11 +1011,81 @@ fn serve_request(
     let aligned =
         request.offset.is_multiple_of(SECTOR) && u64::from(request.length).is_multiple_of(SECTOR);
     let first = request.offset / SECTOR;
+    if request.kind == CMD_METADATA {
+        let data = <&[u8; metadata::BYTES]>::try_from(write_data.as_slice());
+        let (Some(export), Ok(data)) = (export.filter(|_| version == 2 && aligned), data) else {
+            return reply(relay, ep, request.handle, EIO, &[]);
+        };
+        let cursor = usize::try_from(first).unwrap_or(usize::MAX);
+        let path = metadata::path(data);
+        let mut metadata = export.metadata.lock().unwrap();
+        export.flush_pending(&mut metadata, name);
+        let (response, applied) = metadata.exchange(cursor, data, &mut player.last_metadata_edit);
+        if applied.is_some_and(|applied| applied.operation == RECORD_HISTORY) {
+            export.save_history(&mut metadata, name);
+        } else if let Some(applied) =
+            applied.filter(|applied| matches!(applied.operation, TAG_ADD | TAG_REMOVE))
+        {
+            println!(
+                "{}: Tag List {} track {} from {name} ({} tracks)",
+                export.name,
+                if applied.operation == TAG_ADD { "adds" } else { "removes" },
+                applied.track,
+                metadata.tags.len()
+            );
+        } else if let Some(applied) = applied {
+            if player.persist_cap {
+                match path {
+                    Some(path) => {
+                        let cues = metadata.cue_list(applied.track);
+                        match export.write_cues(&path, &cues) {
+                            Ok(()) => {
+                                if metadata
+                                    .pending
+                                    .as_ref()
+                                    .is_some_and(|(track, _)| *track == applied.track)
+                                {
+                                    metadata.pending = None;
+                                    metadata.pending_reported = false;
+                                }
+                            }
+                            Err(error) => {
+                                let same = metadata.pending.as_ref()
+                                    == Some(&(applied.track, path.clone()));
+                                if !same || !metadata.pending_reported {
+                                    eprintln!(
+                                        "{name}: cannot save cue edit {} for track {} to \
+                                         {path}: {error}",
+                                        applied.operation, applied.track
+                                    );
+                                    metadata.pending_reported = true;
+                                }
+                                metadata.pending = Some((applied.track, path));
+                            }
+                        }
+                    }
+                    None => {
+                        if !metadata.pending_reported {
+                            eprintln!(
+                                "{name}: no ANLZ path for the cue edit; shared but not saved"
+                            );
+                            metadata.pending_reported = true;
+                        }
+                    }
+                }
+            }
+        }
+        drop(metadata);
+        return reply(relay, ep, request.handle, 0, &response);
+    }
     let count = u64::from(request.length) / SECTOR;
     let in_range = aligned
         && first
             .checked_add(count)
             .is_some_and(|end| export.as_ref().is_some_and(|export| end <= export.sectors));
+    if std::env::var_os("USBDJLINK_TRACE").is_some() {
+        eprintln!("{name}: trace kind {} drive {drive} sector {first} count {count}", request.kind);
+    }
     match request.kind {
         CMD_READ => {
             stats.reads += 1;
@@ -621,8 +1133,8 @@ fn serve_request(
     }
 }
 
-fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<Vec<Export>> {
-    if paths.len() > MAX_DRIVES || (paths.is_empty() && !auto_usb) {
+fn open_exports(paths: &[(&Path, Option<&str>)], live: bool) -> io::Result<Vec<Export>> {
+    if paths.len() > MAX_DRIVES || (paths.is_empty() && !live) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!("expected 1 to {MAX_DRIVES} export images"),
@@ -634,13 +1146,85 @@ fn open_exports(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<V
         .collect()
 }
 
+/// Merge the sources of drives that come and go: computer sticks and LAN players.
+/// With `--lan-serve`, the drives that have a folder behind them, `exports` and
+/// sticks alike, are also offered to the LAN players.
+fn volume_changes(
+    exports: &[Export],
+    auto_usb: bool,
+    lan: Lan,
+    peers: &Arc<Peers>,
+) -> io::Result<Option<Receiver<VolumeChange>>> {
+    if !auto_usb && !lan.enabled() {
+        return Ok(None);
+    }
+    let (sender, changes) = std::sync::mpsc::channel();
+    let offers = if lan.enabled() {
+        crate::lan::watch(lan, sender.clone(), Arc::clone(peers))?
+    } else {
+        None
+    };
+    if let Some(offers) = &offers {
+        for (index, export) in exports.iter().enumerate() {
+            if let Some(root) = &export.root {
+                offers.mount(format!("drive {}", index + 1), &export.name, root);
+            }
+        }
+    }
+    if auto_usb {
+        let usb = crate::volumes::watch()?;
+            std::thread::Builder::new()
+                .name("usb volumes".into())
+                .spawn(move || {
+                    for change in usb {
+                        if let Some(offers) = &offers {
+                            match &change {
+                                VolumeChange::Mounted(device, export) => match &export.root {
+                                    Some(root) => offers.mount(device.clone(), &export.name, root),
+                                    None => offers.unmount(device.clone()),
+                                },
+                                VolumeChange::Unmounted(device) => offers.unmount(device.clone()),
+                            }
+                        }
+                        if sender.send(change).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+    }
+    Ok(Some(changes))
+}
+
+type Lan = crate::lan::Options;
+
 /// Serve exports to a deck in the emulator, through the relay on this UDP port.
-pub fn serve(paths: &[(&Path, Option<&str>)], port: u16) -> io::Result<()> {
-    let exports = open_exports(paths, false)?;
-    let socket = listen(port)?;
-    serve_with(Drives::new(exports, None), || {
-        Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
-    })
+pub fn serve(paths: &[(&Path, Option<&str>)], ports: &[u16], lan: Lan) -> io::Result<()> {
+    let exports = open_exports(paths, lan.enabled())?;
+    let peers = Arc::new(Peers::default());
+    let changes = volume_changes(&exports, false, lan, &peers)?;
+    let sockets = ports
+        .iter()
+        .copied()
+        .map(listen)
+        .collect::<io::Result<Vec<_>>>()?;
+    let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
+    let (done, results) = std::sync::mpsc::channel();
+    for socket in sockets {
+        let drives = Arc::clone(&drives);
+        let peers = Arc::clone(&peers);
+        let done = done.clone();
+        let name = format!("CDJ-850 relay {}", socket.local_addr()?.port());
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let result = serve_with(&drives, &peers, &name, || {
+                    Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(3600))
+                });
+                let _ = done.send(result);
+            })?;
+    }
+    drop(done);
+    results.recv().map_err(io::Error::other)?
 }
 
 /// Test fixture: volumes arrive as `add device label path` and `remove device`
@@ -679,32 +1263,44 @@ pub fn fixture(port: u16) -> io::Result<()> {
         }
     });
     let socket = listen(port)?;
-    serve_with(drives, || {
+    serve_with(&Mutex::new(drives), &Peers::default(), "link", || {
         Relay::wait_for_link(&socket, Instant::now() + Duration::from_secs(120))
     })
 }
 
-/// Serve the same exports to every deck plugged into this computer's USB.
-pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool) -> io::Result<()> {
-    let exports = open_exports(paths, auto_usb)?;
-    let changes = if auto_usb {
-        #[cfg(target_os = "macos")]
-        {
-            Some(crate::volumes::watch()?)
+/// Debug aid: write the volume a folder is served as to a sparse image file,
+/// so a host FAT driver can check it. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn dump_volume(folder: &Path, out: &Path) -> io::Result<()> {
+    let export = Export::open(folder, None)?;
+    let file = File::create(out)?;
+    file.set_len(export.sectors * SECTOR)?;
+    let mut buf = vec![0; 2048 * SECTOR as usize];
+    let mut sector = 0;
+    while sector < export.sectors {
+        let count = (export.sectors - sector).min(2048);
+        let chunk = &mut buf[..(count * SECTOR) as usize];
+        export.read(sector, chunk, None)?;
+        for (i, part) in chunk.chunks(SECTOR as usize).enumerate() {
+            if part.iter().any(|&b| b != 0) {
+                file.write_all_at(part, (sector + i as u64) * SECTOR)?;
+            }
         }
-        #[cfg(not(target_os = "macos"))]
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "automatic USB volume detection requires macOS",
-        ));
-    } else {
-        None
-    };
+        sector += count;
+    }
+    Ok(())
+}
+
+/// Serve the same exports to every deck plugged into this computer's USB.
+pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool, lan: Lan) -> io::Result<()> {
+    let exports = open_exports(paths, auto_usb || lan.enabled())?;
+    let peers = Arc::new(Peers::default());
+    let changes = volume_changes(&exports, auto_usb, lan, &peers)?;
     let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
     let library = Arc::clone(&drives);
     UsbLink::serve_all(
         || drives.lock().unwrap().refresh(),
-        move |link, name| serve_player(link, &library, &mut Player::new(name)),
+        move |link, name| serve_player(link, &library, &peers, &mut Player::new(name)),
     )
 }
 
@@ -745,14 +1341,15 @@ fn log_deck_state(relay: &impl Transport, name: &str) {
 }
 
 fn serve_with<T: Transport>(
-    drives: Drives,
+    drives: &Mutex<Drives>,
+    peers: &Peers,
+    name: &str,
     mut connect: impl FnMut() -> io::Result<T>,
 ) -> io::Result<()> {
-    let drives = Mutex::new(drives);
-    let mut player = Player::new("link");
+    let mut player = Player::new(name);
     loop {
         let relay = connect()?;
-        match serve_player(&relay, &drives, &mut player) {
+        match serve_player(&relay, drives, peers, &mut player) {
             Err(error) if error.kind() == ErrorKind::ConnectionAborted => {
                 println!("CDJ-850 detached; waiting for it again");
             }
@@ -764,20 +1361,28 @@ fn serve_with<T: Transport>(
 fn serve_player(
     relay: &impl Transport,
     drives: &Mutex<Drives>,
+    peers: &Peers,
     player: &mut Player<'_>,
 ) -> io::Result<()> {
     let name = player.name;
+    let session_id = u32::from_le_bytes(player.hello_setup[2..6].try_into().unwrap());
+    let mut phase = phase::Session::new(peers, session_id);
     let mut stalled_hello = false;
+    let mut resuming_write = false;
+    let reads_at_attach = player.stats.reads;
     'attached: loop {
         let mut bad_hellos = 0;
-        let (version, ep) = loop {
+        let (version, ep, caps) = loop {
             // The hello also makes the deck send a pending request again.
             let hello = relay.reset().and_then(|()| {
                 relay.control_in(player.hello_setup, Instant::now() + Duration::from_secs(10))
             });
             match hello {
                 Ok(reply) => match parse_hello(&reply) {
-                    Ok(ep) => break ep,
+                    Ok((version, ep)) => {
+                        let caps = reply.get(7).copied().unwrap_or(0);
+                        break (version, ep, if version == 2 { caps } else { 0 });
+                    }
                     // Seen once right after the computer configured the deck.
                     Err(error) if bad_hellos < BAD_HELLO_RETRIES => {
                         bad_hellos += 1;
@@ -807,29 +1412,60 @@ fn serve_player(
             }
         };
         relay.start(&ep)?;
+        let phase_enabled = caps & PHASE_CAPABILITY != 0;
+        player.persist_cap = caps & PERSIST_CAPABILITY != 0;
         println!(
-            "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}",
-            ep.bulk_in, ep.bulk_out
+            "{name}: hello from usbb_link, bulk IN 0x{:02x}, bulk OUT 0x{:02x}{}",
+            ep.bulk_in,
+            ep.bulk_out,
+            if caps & PERSIST_CAPABILITY != 0 {
+                ", cue persistence"
+            } else {
+                ""
+            }
         );
+        let mut next_phase = Instant::now() + phase::INTERVAL;
+        let mut refresh_at = Instant::now() + Duration::from_secs(5);
         loop {
-            let result = match relay.bulk_packet(Instant::now() + Duration::from_secs(5)) {
-                Ok(packet) => parse_request(&packet).and_then(|request| {
-                    serve_request(relay, &ep, version, drives, request, player)
-                }),
-                Err(error) if error.kind() == ErrorKind::TimedOut => {
-                    drives.lock().unwrap().refresh();
-                    Ok(())
-                }
+            // A deck cannot publish a link clock until it has mounted an
+            // export. Leave EP0 free while the deck opens the drive list.
+            let poll_phase = phase_enabled && player.stats.reads != reads_at_attach;
+            let deadline = if poll_phase {
+                next_phase.min(refresh_at)
+            } else {
+                refresh_at
+            };
+            let result = match relay.bulk_packet(deadline) {
+                Ok(packet) => match parse_request(&packet) {
+                    Ok(request) => {
+                        resuming_write = false;
+                        serve_request(relay, &ep, version, drives, request, player)
+                    }
+                    // The hello resets the deck's pipes, but any already sent
+                    // write fragments can still arrive before the new header.
+                    Err(_) if resuming_write => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Err(error) if error.kind() == ErrorKind::TimedOut => Ok(()),
                 Err(error) => Err(error),
             };
             match result {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => {
                     eprintln!("{name}: {error}, saying hello again");
+                    resuming_write = true;
                     log_deck_state(relay, name);
                     continue 'attached;
                 }
                 Err(error) => return Err(error),
+            }
+            if poll_phase && Instant::now() >= next_phase {
+                next_phase = Instant::now() + phase::INTERVAL;
+                phase.poll(relay, caps)?;
+            }
+            if Instant::now() >= refresh_at {
+                refresh_at = Instant::now() + Duration::from_secs(5);
+                drives.lock().unwrap().refresh();
             }
             if player.reported.elapsed() >= Duration::from_secs(5) {
                 player.reported = Instant::now();
@@ -924,13 +1560,27 @@ mod tests {
                 assert_eq!(&reply[8..16], &1u64.to_be_bytes());
                 reply[16..].to_vec()
             }
+
+            fn metadata(&self, drive: u16, words: &[u32]) -> Vec<u32> {
+                let mut payload = [0; metadata::BYTES];
+                for (bytes, word) in payload.chunks_exact_mut(4).zip(words) {
+                    bytes.copy_from_slice(&word.to_be_bytes());
+                }
+                self.request(CMD_METADATA, drive, payload.len(), &payload);
+                self.reply()
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                    .collect()
+            }
         }
 
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
         let export = Export::open(path, Some("Shared library")).unwrap();
         let mut original = [0; SECTOR as usize];
         export.read(0, &mut original, None).unwrap();
-        let drives = &Mutex::new(Drives::new(vec![export], None));
+        let other = Export::open(path, Some("Separate library")).unwrap();
+        let drives = &Mutex::new(Drives::new(vec![export, other], None));
+        let peers = &Peers::default();
         let sector = SECTOR as usize;
 
         std::thread::scope(|scope| {
@@ -944,7 +1594,7 @@ mod tests {
                         replies: outgoing,
                         ready: ready_signal,
                     };
-                    let result = serve_player(&link, drives, &mut Player::new(name));
+                    let result = serve_player(&link, drives, peers, &mut Player::new(name));
                     assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionAborted);
                 });
                 TestDeck {
@@ -960,6 +1610,23 @@ mod tests {
             let second = connect("second player");
             second.request(CMD_LIST, 0, LIST_BYTES, &[]);
             assert_eq!(second.reply(), list);
+            assert_ne!(list[1] & 2, 0);
+
+            let track = 42;
+            assert_eq!(&first.metadata(1, &[track, 1, 1, track])[..2], &[1, track]);
+            assert_eq!(&second.metadata(1, &[track])[..2], &[1, track]);
+            assert_eq!(&second.metadata(2, &[track])[..19], &[0; 19]);
+
+            let save = [track, 2, 2, track, 1, 500, 700, 4, 5, 6, 7, 0];
+            first.metadata(1, &save);
+            let snapshot = second.metadata(1, &[track]);
+            assert_ne!(snapshot[17], 0);
+            assert_eq!(&snapshot[18..26], &[1, 1, 500, 700, 4, 5, 6, 7]);
+            let delete = [track, 1, 3, track, 1, 500, 700, 4, 5, 6, 7, 0];
+            second.metadata(1, &delete);
+            let after_retry = first.metadata(1, &save);
+            assert_ne!(after_retry[17], snapshot[17]);
+            assert_eq!(after_retry[18], 0);
 
             first.request(CMD_READ, 1, sector, &[]); // Leave this reply waiting on USB.
             second.request(CMD_READ, 1, sector, &[]);
@@ -977,6 +1644,7 @@ mod tests {
             let reconnected = connect("first player");
             reconnected.request(CMD_READ, 1, sector, &[]);
             assert_eq!(reconnected.reply(), original);
+            assert_eq!(reconnected.metadata(1, &[track]), after_retry);
         });
     }
 
@@ -985,11 +1653,15 @@ mod tests {
         fn export(name: &str) -> Export {
             Export {
                 name: name.into(),
-                backing: Backing::Image(
-                    File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
-                ),
+                backing: Backing::Image {
+                    file: File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap(),
+                    path: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")),
+                    writable: false,
+                },
                 base: 0,
                 sectors: 1,
+                metadata: Mutex::default(),
+                root: None,
             }
         }
 
@@ -1003,7 +1675,7 @@ mod tests {
             .send(VolumeChange::Mounted("disk5s1".into(), export("Second")))
             .unwrap();
         drives.refresh();
-        assert_eq!(&catalogue(&drives, false)[..4], &[2, 1, 0, 0]);
+        assert_eq!(&catalogue(&drives, false)[..4], &[2, 3, 0, 0]);
         let list = catalogue(&drives, true);
         assert_eq!(list[0], 3);
         let second = 4 + 2 * DRIVE_BYTES;
@@ -1077,5 +1749,109 @@ mod tests {
         assert_eq!(parse_hello(&hello).unwrap().0, 2);
         hello[4] = 3;
         assert!(parse_hello(&hello).is_err());
+    }
+
+    #[test]
+    fn image_export_write_cues_updates_the_anlz() {
+        let path = std::env::temp_dir().join(format!(
+            "usbdjlink-image-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, crate::fat::tests::sample_anlz_image()).unwrap();
+        let export = Export::open(&path, Some("Persist test")).unwrap();
+        export
+            .write_cues(
+                "C:/PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT",
+                &[[0, 100, 0, 0, 0, 0, 0]],
+            )
+            .unwrap();
+        let device =
+            crate::fat::FileDevice::new(File::open(&path).unwrap(), 0, 4 * 1024 * 1024).unwrap();
+        let volume = fat::Volume::new(device).unwrap();
+        let data = volume
+            .read_file("PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT")
+            .unwrap();
+        assert_eq!(&data[..4], b"PMAI");
+        assert_eq!(&data[28..32], b"PCOB");
+        assert_eq!(u16::from_be_bytes(data[46..48].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_be_bytes(data[8..12].try_into().unwrap()),
+            data.len() as u32
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Saves cues to a mounted stick (exFAT or Mac OS Extended on macOS) holding the
+    /// GRID128 test export, and reads them back as the deck would.
+    /// `USBDJLINK_MOUNT=/path/to/mount cargo test -- --ignored mounted_stick`
+    #[test]
+    #[ignore]
+    fn mounted_stick_saves_cues_the_deck_reads_back() {
+        struct Served<'a>(&'a Export);
+        impl fat::BlockDevice for Served<'_> {
+            fn len(&self) -> u64 {
+                self.0.sectors * SECTOR
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let first = offset / SECTOR;
+                let end = (offset + buf.len() as u64).div_ceil(SECTOR);
+                let mut data = vec![0; ((end - first) * SECTOR) as usize];
+                self.0.read(first, &mut data, None)?;
+                let skip = (offset % SECTOR) as usize;
+                buf.copy_from_slice(&data[skip..skip + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sync(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mount = PathBuf::from(std::env::var("USBDJLINK_MOUNT").unwrap());
+        let volume = crate::volumes::Volume::at(&mount).unwrap();
+        let export = Export::mounted(volume, "Mounted test".into(), "test").unwrap();
+        let name = "PIONEER/USBANLZ/P07A/0001E2B4/ANLZ0000.DAT";
+        let before = std::fs::read(mount.join(name)).unwrap();
+        // Enough cues to cross a 32 KiB cluster boundary when the file is near one.
+        let cues: Vec<[u32; 7]> = (0..10).map(|n| [n, 1000 * (n + 1), 0, 0, 0, 0, 0]).collect();
+        export.write_cues(&format!("C:/{name}"), &cues).unwrap();
+        let on_stick = std::fs::read(mount.join(name)).unwrap();
+        assert!(on_stick.len() > before.len());
+        let served = fat::Volume::new(Served(&export)).unwrap();
+        assert_eq!(served.read_file(name).unwrap(), on_stick);
+        export.write_cues(&format!("C:/{name}"), &[]).unwrap();
+        let on_stick = std::fs::read(mount.join(name)).unwrap();
+        assert_eq!(served.read_file(name).unwrap(), on_stick);
+        let pdb = served.read_file("PIONEER/rekordbox/export.pdb").unwrap();
+        assert_eq!(pdb, std::fs::read(mount.join("PIONEER/rekordbox/export.pdb")).unwrap());
+    }
+
+    #[test]
+    fn mount_write_replaces_the_file_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "usbdjlink-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("ANLZ0000.DAT");
+        std::fs::write(&target, b"old").unwrap();
+        write_mount(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("usbdjlink-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

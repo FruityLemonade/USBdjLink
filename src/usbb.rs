@@ -127,6 +127,16 @@ impl<'a> Relay<'a> {
         out: &[u8],
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
+        self.control_matching(setup, out, deadline, |_| true)
+    }
+
+    pub(crate) fn control_matching(
+        &self,
+        setup: [u8; 8],
+        out: &[u8],
+        deadline: Instant,
+        matches_reply: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
         let mut packet = Vec::with_capacity(9 + out.len());
         packet.push(0x80);
         packet.extend_from_slice(&setup);
@@ -141,7 +151,11 @@ impl<'a> Relay<'a> {
             }
             match &buf[..len] {
                 datagram if detached(datagram) => return Err(detached_error()),
-                [0x80, _, _, _, _, _, _, _, _, 0, data @ ..] => return Ok(data.to_vec()),
+                [0x80, _, _, _, _, _, _, _, _, 0, data @ ..] => {
+                    if matches_reply(data) {
+                        return Ok(data.to_vec());
+                    }
+                }
                 [0x80, _, _, _, _, _, _, _, _, _, ..] => {
                     return Err(io::Error::other(format!(
                         "CDJ-850 USB control request 0x{:02x}/0x{:02x} stalled or timed out",
