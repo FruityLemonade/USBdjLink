@@ -2,8 +2,4 @@
 .DS_Store
 __pycache__/
 *.pyc
-
-# Patched Pioneer firmware images stay local.
-/firmware/build/**/*.UPD
-/firmware/build/**/*.bin
 .claude/

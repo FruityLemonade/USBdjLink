@@ -2,17 +2,19 @@
 
 The Rust app serves a computer-hosted rekordbox export to QEMU over NBD with `serve`, checks rear USB-B communication with `probe`, verifies a 512-byte export sector through USB-B with `read-sector`, and serves exports to the CDJ-850's USB+PC drive selector with `link` (emulator) or `link-usb` (USB cable). On macOS, `link-usb` can serve flash drives directly as they are plugged in.
 
-## Firmware patcher
+## Repository scope
 
-[Open the patcher](https://fruitylemonade.github.io/USBdjLink/) to build a CDJ-850 update in the browser from your original v1.13 `C850MAIN.UPD`. It offers the [cdj-850-mods](https://fruitylemonade.github.io/cdj-850-mods/) Experimental build plus the `usbb_link` mod, or the stock firmware with a new version number. Keep the original update for recovery. The site's source is in [`patcher`](patcher).
+This repository is the bridge application only. The CDJ-850 firmware side (the `usbb_link`, `usbb_ramdisk` and `usbb_sector` mods, their documentation and build records, and the browser patcher that builds a CDJ-850 update) lives in [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods): see its `mods/usbb_*` folders and [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md). The CDJ-850 emulator is [cdj-850-emulator](https://github.com/FruityLemonade/cdj-850-emulator).
+
+The commands below, and the check scripts in `tools/`, expect both checkouts next to this one (`../cdj-850-mods`, `../cdj-850-emulator`). Set `CDJ_MODS` and `CDJ_EMULATOR` to use other locations; `CDJ850_EMU_DIR` is still accepted for the emulator. A script exits with a message when a checkout is missing.
 
 ## Browse and play a computer-hosted export
 
-Run these commands from the USBdjLink project folder. Point `CDJ850_EMU_DIR` at the emulator checkout in each terminal that runs its tools. Start with a legacy rekordbox Device Library export whose root contains `PIONEER/rekordbox/export.pdb`, the analysis tree, and the audio files. Use the existing raw FAT stick image if the emulator setup already made one.
+Run these commands from the USBdjLink project folder. Set `CDJ_EMULATOR` to the emulator checkout in each terminal that runs its tools. Start with a legacy rekordbox Device Library export whose root contains `PIONEER/rekordbox/export.pdb`, the analysis tree, and the audio files. Use the existing raw FAT stick image if the emulator setup already made one.
 
 ```sh
-export CDJ850_EMU_DIR="$HOME/Documents/cdj-nxs2"
-"$CDJ850_EMU_DIR/.venv/bin/python" "$CDJ850_EMU_DIR/scripts/media/make_usb_image.py" \
+export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
+"$CDJ_EMULATOR/.venv/bin/python" "$CDJ_EMULATOR/scripts/media/make_usb_image.py" \
   /path/to/export /tmp/cdj850-export.img 256
 cargo run --locked -- serve /tmp/cdj850-export.img
 ```
@@ -27,7 +29,7 @@ qemu-nbd --persistent --shared=4 --read-only --format=raw \
 The emulator binary also has QEMU's embedded NBD server. To use it, run a second QEMU process with an empty machine, then start the server from its monitor. In the deck launch command below, use `nbd://127.0.0.1:10809/export` for this named export.
 
 ```sh
-"$CDJ850_EMU_DIR/qemu-build-eb/qemu-system-sh4eb" -M none -nodefaults -display none -monitor stdio \
+"$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M none -nodefaults -display none -monitor stdio \
   -drive if=none,id=export,format=raw,file=/tmp/cdj850-export.img,readonly=on
 ```
 
@@ -39,8 +41,8 @@ The emulator binary also has QEMU's embedded NBD server. To use it, run a second
 In another terminal, launch the deck. Replace the flash path with a build containing `waveform` and `bpm_decimals` to check the mods. QEMU takes all guest writes in a disposable overlay, so the deck can open files for update while Rust serves the original read-only image over [NBD](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md).
 
 ```sh
-"$CDJ850_EMU_DIR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 \
-  -drive "if=pflash,format=raw,file=$CDJ850_EMU_DIR/extract/cdj850/flash_cdj850.bin,snapshot=on" \
+"$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 \
+  -drive "if=pflash,format=raw,file=$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin,snapshot=on" \
   -drive if=none,id=export,format=raw,file=nbd://127.0.0.1:10809/,snapshot=on \
   -device usb-storage,drive=export,port=1
 ```
@@ -57,22 +59,23 @@ Start a fresh deck with `CDJ_USBF_HOST=27020` and press **PC**. The app asks the
 
 ```sh
 CDJ_USBF_HOST=27020 CDJ850_PANEL_SCRIPT=3000:pc:300 \
-  "$CDJ850_EMU_DIR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
+  "$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
   -icount shift=5,sleep=off \
-  -drive "if=pflash,format=raw,file=$CDJ850_EMU_DIR/extract/cdj850/flash_cdj850.bin,snapshot=on"
+  -drive "if=pflash,format=raw,file=$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin,snapshot=on"
 ```
 
 ## Read sector 0 through the rear USB-B port
 
-The firmware mods live in [`firmware/mods`](firmware/mods). The emulator's build tools only find mods inside its own `mods` folder, so link them there once, as [firmware/README.md](firmware/README.md) shows.
+The firmware mods live in cdj-850-mods (`mods/usbb_sector`, see [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md)). The mod tools run from that checkout and read the stock flash from the emulator's `extract/` folder.
 
 Build a separate emulator flash with the `usbb_sector` firmware mod for CDJ-850 MAIN 1.13. Use the same raw export image as for the NBD setup.
 
 ```sh
-export CDJ850_EMU_DIR="$HOME/Documents/cdj-nxs2"
+export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
+export CDJ_MODS="$HOME/Documents/cdj-850-mods"
 (
-  cd "$CDJ850_EMU_DIR"
-  python3 mods/patch_main.py --model cdj850 --flash extract/cdj850/flash_cdj850.bin \
+  cd "$CDJ_MODS"
+  python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
     /tmp/usbdjlink-sector-flash.bin usbb_sector
 )
 cargo run --locked -- read-sector /tmp/cdj850-export.img
@@ -82,7 +85,7 @@ With the Rust app listening, start the emulated deck in a second terminal. The p
 
 ```sh
 CDJ_USBF_HOST=27020 CDJ850_PANEL_SCRIPT=6000:pc:300 \
-  "$CDJ850_EMU_DIR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
+  "$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
   -icount shift=5,sleep=off \
   -drive if=pflash,format=raw,file=/tmp/usbdjlink-sector-flash.bin,snapshot=on
 ```
@@ -96,22 +99,23 @@ The app reads the first 512 bytes of the export image and sends them over endpoi
 Build an emulator flash with the `usbb_link` firmware mod for CDJ-850 MAIN 1.13. Press **USB** and **PC** together to open the drive list. A second press within 250 ms counts as the same gesture, and a key that drops out of the panel frames for less than 60 ms still counts as held. Turn and push the rotary selector to mount an export as drive `C` and open its stock rekordbox browser. **BACK** at the export's top menu returns to the drive list. Press **USB** alone or repeat **USB+PC** to restore USB-A host mode. The check script exercises two exports and also tests boot, USB-A browsing and stock PC mode.
 
 ```sh
-export CDJ850_EMU_DIR="$HOME/Documents/cdj-nxs2"
+export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
+export CDJ_MODS="$HOME/Documents/cdj-850-mods"
 (
-  cd "$CDJ850_EMU_DIR"
-  python3 mods/patch_main.py --model cdj850 --flash extract/cdj850/flash_cdj850.bin \
+  cd "$CDJ_MODS"
+  python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
     /tmp/usbdjlink-link-flash.bin usbb_link usbb_link_irq usbb_link_source usbb_link_keys usbb_link_display
   python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
 )
 cargo build --locked
-"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usbb_link.py \
+"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_link.py \
   --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
 ```
 
-`tools/check_usb_hotplug.py` uses the same flash and map. It inserts sticks into an empty selector, ejects a source above the highlighted one, pulls the playing source and reinserts a stick under a reused BSD device name. The test drives the debug bridge's `fixture` command, where stdin lines stand in for Disk Arbitration events.
+`tools/check_usb_hotplug.py` (both scripts also need `CDJ_MODS`, which supplies `trace_block_layer.py`) uses the same flash and map. It inserts sticks into an empty selector, ejects a source above the highlighted one, pulls the playing source and reinserts a stick under a reused BSD device name. The test drives the debug bridge's `fixture` command, where stdin lines stand in for Disk Arbitration events.
 
 ```sh
-"$CDJ850_EMU_DIR/.venv/bin/python" tools/check_usb_hotplug.py \
+"$CDJ_EMULATOR/.venv/bin/python" tools/check_usb_hotplug.py \
   --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
 ```
 

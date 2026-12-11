@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check USB+PC, two export selections, BACK and normal CDJ-850 source buttons."""
+"""Check USB+PC, two export selections, BACK and normal CDJ-850 source buttons.
+
+Needs a cdj-850-mods checkout (CDJ_MODS, default ../cdj-850-mods) and a
+cdj-850-emulator checkout (CDJ_EMULATOR or CDJ850_EMU_DIR, default
+../cdj-850-emulator).
+"""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -14,8 +19,23 @@ import time
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-EMU = Path(os.environ.get("CDJ850_EMU_DIR", Path.home() / "Documents" / "cdj-nxs2")).resolve()
-sys.path[:0] = [str(EMU / "scripts" / subdir) for subdir in ("debug", "run")]
+
+
+def checkout(env, default, marker, what):
+    """Find a sibling checkout (env var, else ../<default>) or exit with a clear message."""
+    path = Path(os.environ.get(env) or ROOT.parent / default).expanduser().resolve()
+    if not (path / marker).exists():
+        sys.exit(f"{what} not found at {path} (no {marker}). Clone it next to this "
+                 f"repository or set {env} to its path.")
+    return path
+
+
+# cdj-850-mods: the usbb_* firmware mods, patch_main.py and tools/trace_block_layer.py.
+MODS = checkout("CDJ_MODS", "cdj-850-mods", "tools/trace_block_layer.py", "cdj-850-mods checkout")
+# cdj-850-emulator: QEMU, scripts/ and the .venv. CDJ850_EMU_DIR is the older name.
+EMU = checkout("CDJ_EMULATOR" if os.environ.get("CDJ_EMULATOR") else "CDJ850_EMU_DIR",
+               "cdj-850-emulator", "scripts/debug/cdj850_trace.py", "cdj-850-emulator checkout")
+sys.path[:0] = [str(MODS / "tools")] + [str(EMU / "scripts" / subdir) for subdir in ("debug", "run")]
 import cdj850_trace as tr  # noqa: E402
 import cdj_panelsock  # noqa: E402
 import trace_block_layer as tbl  # noqa: E402
