@@ -54,11 +54,11 @@ Detach is `0x0C01D028`. It runs when the LUN reports a removal (`0x0C01D5F4`, st
 
 ## Emulator trace
 
-[`tools/trace_block_layer.py`](../tools/trace_block_layer.py) boots the stock MAIN 1.13 flash with the emulator's trace stick: a 32 MB FAT16 image with the tracks GRID128 and GRID96, built by `cdj850_trace.build_stick`. It sets gdbstub breakpoints on the dispatcher, the SCSI read and write, the attach routine, `0x0C10E094` and `0x0C10DB3A`. It then selects USB, loads GRID128 and records about 15 s of playback. The run below ended in state 3 (playing), with 3,556 stops in 64 s of host time **[emu]**.
+[`tools/trace_block_layer.py`](https://github.com/FruityLemonade/cdj-850-mods/blob/main/tools/trace_block_layer.py) (cdj-850-mods) boots the stock MAIN 1.13 flash with the emulator's trace stick: a 32 MB FAT16 image with the tracks GRID128 and GRID96, built by `cdj850_trace.build_stick`. It sets gdbstub breakpoints on the dispatcher, the SCSI read and write, the attach routine, `0x0C10E094` and `0x0C10DB3A`. It then selects USB, loads GRID128 and records about 15 s of playback. The run below ended in state 3 (playing), with 3,556 stops in 64 s of host time **[emu]**.
 
 ```sh
-CDJ850_EMU_DIR=~/Documents/cdj-nxs2 \
-  ~/Documents/cdj-nxs2/.venv/bin/python tools/trace_block_layer.py --out /tmp/block_layer_trace.json
+export CDJ_EMULATOR=~/Documents/cdj-850-emulator CDJ_MODS=~/Documents/cdj-850-mods
+"$CDJ_EMULATOR/.venv/bin/python" "$CDJ_MODS/tools/trace_block_layer.py" --out /tmp/block_layer_trace.json
 ```
 
 - **Only one SCSI read skips the driver.** 1,744 of 1,745 SCSI reads came from `0x0C01D0D6`, the dispatcher's read path. The other one was `fs_get_partition`, which read LBA 0, one sector, from `0x0C09837E`. All 32 SCSI writes came from the dispatcher's write path.
@@ -69,23 +69,23 @@ CDJ850_EMU_DIR=~/Documents/cdj-nxs2 \
 
 ## RAM-backed driver check
 
-The `usbb_ramdisk` mod ([`firmware/mods/usbb_ramdisk`](../firmware/mods/usbb_ramdisk), linked into the emulator checkout like `usbb_sector`; see [firmware/README.md](../firmware/README.md)) replaces the SCSI dispatcher with a payload driver that serves a FAT partition linked into the payload. It mounted that partition as drive `C` with USB-A empty, and the deck loaded and played GRID128 from it **[emu]**.
+The `usbb_ramdisk` mod ([`mods/usbb_ramdisk`](https://github.com/FruityLemonade/cdj-850-mods/blob/main/mods/usbb_ramdisk) in cdj-850-mods; see [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md)) replaces the SCSI dispatcher with a payload driver that serves a FAT partition linked into the payload. It mounted that partition as drive `C` with USB-A empty, and the deck loaded and played GRID128 from it **[emu]**.
 
-- **Image.** [`tools/make_ram_image.py`](../tools/make_ram_image.py) builds a 1,200 KiB FAT12 partition with one 1-bar GRID128 track (2.9 s of WAV, 737 KB of files) and about 470 KB free for `USBMNG.DAT`. It writes the bare partition to `<out>.part` and an MBR copy to `<out>`. The payload region holds 1,507,292 bytes, so this payload is 1,230,256 bytes. The stock deck mounts and plays the MBR copy from USB-A too, so the firmware accepts FAT12.
+- **Image.** [`tools/make_ram_image.py`](https://github.com/FruityLemonade/cdj-850-mods/blob/main/tools/make_ram_image.py) (cdj-850-mods) builds a 1,200 KiB FAT12 partition with one 1-bar GRID128 track (2.9 s of WAV, 737 KB of files) and about 470 KB free for `USBMNG.DAT`. It writes the bare partition to `<out>.part` and an MBR copy to `<out>`. The payload region holds 1,507,292 bytes, so this payload is 1,230,256 bytes. The stock deck mounts and plays the MBR copy from USB-A too, so the firmware accepts FAT12.
 - **Driver** `usbb_ramdisk_driver(vol, cmd, sector, buf, count)`. `cmd` 1 copies from the image and returns 0 (−8 out of range). `cmd` 2 copies into it and returns 0 (−9 out of range). `cmd` 5 returns 0. `cmd` 7 repeats the stock media check `0x0C01D10A` on the image: it reads sector `vol[0x60]` into `0x0C098830`, the boot sector `vol[0x2C]` into `0x0C098748`, and the FSInfo sector into `0x0C098724` on FAT32. Then it sets `vol[0x6E]` bit 7. `cmd` 8 clears that bit. Every other `cmd` returns −16.
 - **Mount.** A pool redirect of the MSC poll task's LUN getter (`0x0C01C634`, pool word `0x0C01D76C`, loaded only at `0x0C01D70E`) calls `usbb_ramdisk_poll` once per loop, about once a second. On the second call it replays the FAT branch of the attach routine: `find_drive('C')` (`0x0C01D34A`, gives up if a stick holds `C`), the slot tables, `0x0C1E12D8 = -1` (`0x0C10EDAC`), `ini_disk_sect`, `vol[0x2C] = vol[0x74] = 0`, `ini_cache`, `ini_blk_cache_dir`, `refresh_cache`, `0x0C0986C6(vol, 0)`, `ct_mount_disk`, `0x0C10E094('C', 3, 0, 0)` and `0x0C10DB3A()`. It skips `fs_get_partition` and the HFS+ probe. The stock getter's result is passed through, so the MSC task works as before.
 - **Calling convention.** `ini_cache` (`0x0C094998`) takes a third argument, the cache size `0x10084`, in `r6`. The attach routine leaves it there from computing the slot offset, so it is easy to miss. Without it `ini_cache` jumps to a garbage address. The other calls take the arguments listed in [Mount](#mount-usbh_msc_attach_drive-0x0c01cc54). `ini_blk_cache_dir` is `(vol, 0x0C8169C8, 0x20000, 4, 0x0C8369C8)` for slot 0.
 - **Result.** The mount finished at 5.2 s. Status was 0, and nothing was left in `usbb_ramdisk_other`. There were 250 reads (1,326 sectors), all from the FAT cache `0x0C095310`, and 28 writes (816 sectors) from `0x0C09536A`. There were no SCSI calls. A stock USB-A run of the same image made the same 250 FAT reads and 28 writes, plus the MBR read and the HFS+ probe read that the mod skips. The player state was 3 (playing).
 
 ```sh
-export CDJ850_EMU_DIR=~/Documents/cdj-nxs2
-"$CDJ850_EMU_DIR/.venv/bin/python" tools/make_ram_image.py /tmp/usbdjlink-ram.img
-cp /tmp/usbdjlink-ram.img.part firmware/mods/usbb_ramdisk/cdj850/payload/include/usbb_ramdisk.img
-(cd "$CDJ850_EMU_DIR" &&
-  python3 mods/patch_main.py --model cdj850 --flash extract/cdj850/flash_cdj850.bin \
-    /tmp/usbdjlink-ramdisk-flash.bin usbb_ramdisk &&
-  python3 mods/payloadbuild.py /tmp/usbb_ramdisk_payload.bin usbb_ramdisk)
-"$CDJ850_EMU_DIR/.venv/bin/python" tools/trace_block_layer.py --stick /tmp/usbdjlink-ram.img \
+export CDJ_EMULATOR=~/Documents/cdj-850-emulator CDJ_MODS=~/Documents/cdj-850-mods
+cd "$CDJ_MODS"
+"$CDJ_EMULATOR/.venv/bin/python" tools/make_ram_image.py /tmp/usbdjlink-ram.img
+cp /tmp/usbdjlink-ram.img.part mods/usbb_ramdisk/cdj850/payload/include/usbb_ramdisk.img
+python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
+  /tmp/usbdjlink-ramdisk-flash.bin usbb_ramdisk
+python3 mods/payloadbuild.py /tmp/usbb_ramdisk_payload.bin usbb_ramdisk
+"$CDJ_EMULATOR/.venv/bin/python" tools/trace_block_layer.py --stick /tmp/usbdjlink-ram.img \
   --flash /tmp/usbdjlink-ramdisk-flash.bin --no-stick --map /tmp/usbb_ramdisk_payload.map \
   --out /tmp/ramdisk_trace.json --play-secs 3
 ```
@@ -115,7 +115,7 @@ In QEMU, the check displayed both exports, played `SECOND104` from the second im
 
 These results describe the original single-export prototype.
 
-The `usbb_link` mod ([`firmware/mods/usbb_link`](../firmware/mods/usbb_link), three pool redirects and about 3 KB of payload) serves drive `C` from the computer over the rear USB-B port. With USB-A empty, the deck in the emulator loaded and played GRID128 from the 32 MB trace stick that `cdj850-bridge link` served.
+The `usbb_link` mod ([`mods/usbb_link`](https://github.com/FruityLemonade/cdj-850-mods/blob/main/mods/usbb_link) in cdj-850-mods, three pool redirects and about 3 KB of payload) serves drive `C` from the computer over the rear USB-B port. With USB-A empty, the deck in the emulator loaded and played GRID128 from the 32 MB trace stick that `cdj850-bridge link` served.
 
 **USB-B while the deck stays a player.** Both ports share the SH7263's single USB controller, so stock **PC** mode cannot carry the link. The **[emu]** runs showed three things:
 

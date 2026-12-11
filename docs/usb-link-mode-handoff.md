@@ -14,7 +14,7 @@ The original design handoff follows.
 - **List contents:** computer drives only for now. The bridge serves several exports, each listed by name. Other players over PRO DJ LINK come later, so keep the list generic: an entry has a kind, a name and a source.
 - **Start:** the combo only. Remove the current auto-switch at boot (the second MSC poll pass in `usbb_link_poll` posts message 31 when USB-A is empty). The deck boots stock, so USB-A and stock PC mode work as before until the combo is pressed.
 
-## Current state (`firmware/mods/usbb_link`)
+## Current state (`mods/usbb_link` in cdj-850-mods)
 
 - `usbb_link_poll` (pool redirect of the LUN getter `0x0C01C634`) switches to USB-B on its second call. Then it mounts drive `C` after the first hello.
 - `usbb_link_irq` adds interface 5 (bulk OUT `0x04` on pipe 4, bulk IN `0x85` on pipe 5) and carries NBD read and write requests.
@@ -23,12 +23,12 @@ The original design handoff follows.
 
 ## Findings from this session
 
-**Buttons** (`cdj-nxs2/docs/cdj850-modding.md` §4b.1)
+**Buttons** (`docs/cdj850-modding.md` in cdj-850-mods §4b.1)
 - **USB** is internal K0 bit `0x0001` (`u16 0x0CE6CA08`). **PC** is the button the docs call `LINK`: K2 bit `0x0001` (`u16 0x0CE6CA0C`), panel word 3 `0x0001` "PC (LINK)".
 - The clean hook point for combos is the `bsr panel_keys_to_internal_words` at `0x0C0ED1FA` in the DjControlTask loop. After that call, K0..K2 hold the level state. A mod keeps its own previous copy, detects that both bits are newly held, and clears both bits before the state tick `FUN_0C0EC73C`, so that neither stock USB-source entry nor PC mode fires.
 - Watch the press order. Users rarely press both on the same frame. Options: delay acting on a lone USB or PC press by about 150 ms, or detect the second key while the first is still held and undo the first one's effect. The first is simpler. Clearing a bit for a few cycles hides it from the stock edge rule.
 
-**Browse internals** (§"Browse history and sort" there, plus `mods/browse`)
+**Browse internals** (§"Browse history and sort" there, plus `mods/browse` in cdj-850-mods)
 - The browser is a DB client. Requests go through the menu cache `0x0C0BBABE` (pool `0x0C051CEC`), with selection low half `0x0301` for USB. Request `0x1000` is the top menu, and its rows have types `0x81..` (categories `0x63` on the dot-matrix row). Results pass the finalizer `0x0C0BABAC` (pool `0x0C0BB804`), with rows at `+0x44`, `0x14` bytes each.
 - The stock firmware already has a **player/media select screen for LINK**: the strings `USB at PLAYER%d`, `SD at PLAYER%d`, `%s@PLAYER%d` and `PLAYER%d` (around `0x0C151980`–`0x0C151B28`) and `dbcl_Connect()` (`0x0C150A08`). Not traced yet. This is the closest stock analogue to SOURCE and the best candidate for the first level. If its list can be fed synthetic entries, "other players" later comes almost for free.
 - `player_enter_usb_source` `0x0C0EEFB0` is the only named source function. The 850's own PC/LINK source entry (`0x0C0EF112`, which sends message 31 via `0x0C10B4FE`) is in the same area.
