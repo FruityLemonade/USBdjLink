@@ -28,7 +28,7 @@ This note covers the CDJ-850 MAIN 1.13 path from a file open to a SCSI read on t
 
 ## Mount: `usbh_msc_attach_drive` (`0x0C01CC54`)
 
-This routine has no Ghidra function. The decompiler skips it, so read it with `tools/sh-elf/bin/sh-elf-objdump -b binary -m sh2a -EB --adjust-vma=0x0c000000`. The MSC poll loop calls it at `0x0C01D7A8`, through pool `0x0C01DA20`, once the LUN state `+0x60` is 1. Its arguments are `r4` = LUN and `r5` = `LUN+0x38` (inquiry strings). In order:
+This routine has no Ghidra function. The decompiler skips it, so read it with the sh-elf toolchain from cdj-850-mods (`tools/sh_elf_toolchain.sh` builds it): `$CDJ_MODS/tools/sh-elf/bin/sh-elf-objdump -b binary -m sh2a -EB --adjust-vma=0x0c000000`. The MSC poll loop calls it at `0x0C01D7A8`, through pool `0x0C01DA20`, once the LUN state `+0x60` is 1. Its arguments are `r4` = LUN and `r5` = `LUN+0x38` (inquiry strings). In order:
 
 1. Takes a slot through `0x0C01DAF2`. There is only one slot (`slot < 1`).
 2. **`fs_get_partition` (`0x0C09835C`) reads the MBR by calling the SCSI read `0x0C01D612` directly, through pool `0x0C0985F0`.** This is the only read that bypasses the dispatcher. It checks `0x55AA` at `+0x1FE`.
