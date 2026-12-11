@@ -1,0 +1,76 @@
+From c496efc10af117fc3f89c84fbb16a57ad495d649 Mon Sep 17 00:00:00 2001
+From: FruityLemonade <noreply@localhost>
+Date: Wed, 9 Dec 2026 12:54:34 +0100
+Subject: [PATCH] Build on Windows: Unix-only volume helpers fall back
+
+is_mount_point and size_of use Unix metadata and statvfs. Off Unix a plain
+candidate is never offered and a medium's size is unknown, so the crate
+compiles for Windows; pin_to_interface's fallback names the socket too.
+---
+ crates/prolink/src/socket.rs  |  1 +
+ crates/prolink/src/volumes.rs | 16 ++++++++++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/crates/prolink/src/socket.rs b/crates/prolink/src/socket.rs
+index 3862c9f..3a42c53 100644
+--- a/crates/prolink/src/socket.rs
++++ b/crates/prolink/src/socket.rs
+@@ -238,6 +238,7 @@ fn pin_to_interface(socket: &Socket, interface: &Interface) -> Result<()> {
+         // Nothing to do; the routing table decides. Named so the silence is
+         // deliberate rather than an oversight.
+         let _ = interface;
++        let _ = socket;
+     }
+     Ok(())
+ }
+diff --git a/crates/prolink/src/volumes.rs b/crates/prolink/src/volumes.rs
+index 0bc1c7e..f41ac31 100644
+--- a/crates/prolink/src/volumes.rs
++++ b/crates/prolink/src/volumes.rs
+@@ -120,6 +120,7 @@ pub fn local_volumes() -> Vec<Volume> {
+ 
+ /// Whether a directory is where a filesystem is mounted: on another device
+ /// than its parent, and not reached through a link.
++#[cfg(unix)]
+ fn is_mount_point(path: &Path) -> bool {
+     use std::os::unix::fs::MetadataExt;
+     let (Ok(own), Some(parent)) = (std::fs::symlink_metadata(path), path.parent()) else {
+@@ -128,6 +129,13 @@ fn is_mount_point(path: &Path) -> bool {
+     own.is_dir() && std::fs::metadata(parent).is_ok_and(|parent| parent.dev() != own.dev())
+ }
+ 
++/// Elsewhere (Windows) there are no `/media` mounts to tell apart: a plain
++/// candidate is never offered, only a rekordbox medium.
++#[cfg(not(unix))]
++fn is_mount_point(_path: &Path) -> bool {
++    false
++}
++
+ /// Whether the mount table `table` (in `/proc/self/mounts` form) has a USB
+ /// disk mounted at `mount_point`: a `/dev/sd*` device, for the reasons the
+ /// module documentation gives. A card's own partitions (`/dev/mmcblk0p5`), a
+@@ -226,6 +234,7 @@ pub fn label_of(mount_point: &Path) -> String {
+ ///
+ /// Free as an unprivileged user sees it, as `df` reports it. The volume is
+ /// read once, when it is offered: a deck mounts its sticks read-only.
++#[cfg(unix)]
+ pub fn size_of(mount_point: &Path) -> Option<(u64, u64)> {
+     let stats = rustix::fs::statvfs(mount_point).ok()?;
+     let block = stats.f_frsize;
+@@ -235,6 +244,13 @@ pub fn size_of(mount_point: &Path) -> Option<(u64, u64)> {
+     ))
+ }
+ 
++/// Not known off Unix: the deck shows the medium without a size.
++#[cfg(not(unix))]
++#[must_use]
++pub fn size_of(_mount_point: &Path) -> Option<(u64, u64)> {
++    None
++}
++
+ /// The block device mounted at a path, from the kernel's mount table.
+ fn device_at(mount_point: &Path) -> Option<PathBuf> {
+     let table = std::fs::read_to_string("/proc/self/mounts").ok()?;
+-- 
+2.39.5 (Apple Git-154)
+

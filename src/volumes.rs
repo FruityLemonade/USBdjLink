@@ -96,20 +96,49 @@ fn media_id(bsd: &CStr) -> Option<u64> {
 pub(crate) struct Volume {
     bsd: CString,
     id: u64,
+    pub(crate) path: std::path::PathBuf,
+}
+
+fn mount_source(path: &Path) -> Option<String> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    let source = unsafe { CStr::from_ptr(stat.f_mntfromname.as_ptr()) };
+    Some(source.to_string_lossy().into_owned())
 }
 
 impl Volume {
+    pub(crate) fn check(&self) -> io::Result<()> {
+        let expected = format!("/dev/{}", self.bsd.to_string_lossy());
+        if media_id(&self.bsd) != Some(self.id)
+            || !self.path.is_dir()
+            || mount_source(&self.path).as_deref() != Some(expected.as_str())
+        {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                "USB volume was removed or remounted",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The volume mounted at `path`, for tests against a mounted disk image.
+    #[cfg(test)]
+    pub(crate) fn at(path: &Path) -> io::Result<Self> {
+        let source = mount_source(path).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        let bsd = CString::new(source.trim_start_matches("/dev/")).unwrap();
+        let id = media_id(&bsd).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        Ok(Self { bsd, id, path: path.to_owned() })
+    }
+
     pub(crate) fn open(&self) -> io::Result<File> {
         let path = format!("/dev/r{}", self.bsd.to_string_lossy());
         let file = File::open(path)?;
         // Check after opening so a recycled disk name cannot route reads to a
         // different stick. Close after each request to let macOS eject normally.
-        if media_id(&self.bsd) != Some(self.id) {
-            return Err(io::Error::new(
-                ErrorKind::NotFound,
-                "USB volume was removed",
-            ));
-        }
+        self.check()?;
         Ok(file)
     }
 }
@@ -163,14 +192,17 @@ impl Description {
         number.try_into().ok()
     }
 
-    fn external_usb_fat(&self) -> bool {
-        unsafe {
+    /// The file system of an external USB volume the bridge can serve:
+    /// "msdos" (FAT, read raw), or "exfat" or "hfs" (served from the mount).
+    fn external_usb_kind(&self) -> Option<String> {
+        let external = unsafe {
             let internal = self.get(kDADiskDescriptionDeviceInternalKey);
             !internal.is_null()
                 && CFEqual(internal, kCFBooleanFalse.cast()) != 0
                 && self.text(kDADiskDescriptionDeviceProtocolKey).as_deref() == Some("USB")
-                && self.text(kDADiskDescriptionVolumeKindKey).as_deref() == Some("msdos")
-        }
+        };
+        let kind = self.text(unsafe { kDADiskDescriptionVolumeKindKey })?;
+        (external && matches!(kind.as_str(), "msdos" | "exfat" | "hfs")).then_some(kind)
     }
 }
 
@@ -182,7 +214,7 @@ impl Drop for Description {
 
 struct Watcher {
     changes: Sender<VolumeChange>,
-    mounted: HashMap<String, u64>,
+    mounted: HashMap<String, (u64, std::path::PathBuf)>,
 }
 
 impl Watcher {
@@ -201,46 +233,58 @@ impl Watcher {
         }
         let description = Description(description);
         let path = description.get(unsafe { kDADiskDescriptionVolumePathKey });
-        if path.is_null()
-            || unsafe { CFGetTypeID(path) != CFURLGetTypeID() }
-            || !description.external_usb_fat()
-        {
+        let kind = description.external_usb_kind();
+        let Some(kind) = kind.filter(|_| {
+            !path.is_null() && unsafe { CFGetTypeID(path) == CFURLGetTypeID() }
+        }) else {
             self.remove(device);
             return;
-        }
+        };
         let Some(id) = media_id(bsd) else { return };
-        if self.mounted.get(device) == Some(&id) {
-            return;
-        }
-        self.remove(device);
         let mut buf = [0; 1024];
         if unsafe {
             CFURLGetFileSystemRepresentation(path.cast(), 0, buf.as_mut_ptr(), buf.len() as _)
         } == 0
         {
+            self.remove(device);
             return;
         }
         let path = unsafe { CStr::from_ptr(buf.as_ptr().cast()) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
-        if !path.join("PIONEER/rekordbox/export.pdb").is_file() {
+        if !path.join("PIONEER/rekordbox/export.pdb").is_file()
+            && !path.join(".PIONEER/rekordbox/export.pdb").is_file()
+        {
+            self.remove(device);
             return;
         }
-        let size = description.number(unsafe { kDADiskDescriptionMediaSizeKey });
-        let block = description.number(unsafe { kDADiskDescriptionMediaBlockSizeKey });
-        let Some(size) = size.filter(|&size| size >= 512 && block == Some(512)) else {
-            eprintln!("USB volume {device}: expected a 512-byte-sector device");
+        if self.mounted.get(device) == Some(&(id, path.to_owned())) {
             return;
-        };
+        }
+        self.remove(device);
         let name = description
             .text(unsafe { kDADiskDescriptionVolumeNameKey })
             .unwrap_or_else(|| device.to_owned());
         let volume = Volume {
             bsd: bsd.to_owned(),
             id,
+            path: path.to_owned(),
         };
-        match Export::usb(volume, name, size) {
+        let export = if kind == "msdos" {
+            let size = description.number(unsafe { kDADiskDescriptionMediaSizeKey });
+            let block = description.number(unsafe { kDADiskDescriptionMediaBlockSizeKey });
+            let Some(size) = size.filter(|&size| size >= 512 && block == Some(512)) else {
+                eprintln!("USB volume {device}: expected a 512-byte-sector device");
+                return;
+            };
+            Export::usb(volume, name, size)
+        } else {
+            let label = if kind == "exfat" { "exFAT" } else { "Mac OS Extended" };
+            Export::mounted(volume, name, label)
+        };
+        match export {
             Ok(export) => {
-                self.mounted.insert(device.to_owned(), id);
+                self.mounted
+                    .insert(device.to_owned(), (id, path.to_owned()));
                 let _ = self
                     .changes
                     .send(VolumeChange::Mounted(device.to_owned(), export));
@@ -325,4 +369,24 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
         .map_err(|_| io::Error::other("could not start macOS Disk Arbitration"))?;
     println!("Watching for mounted USB rekordbox exports");
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_source_reports_the_root_volume() {
+        assert!(mount_source(Path::new("/")).is_some());
+    }
+
+    #[test]
+    fn a_missing_media_id_fails_the_volume_check() {
+        let volume = Volume {
+            bsd: CString::new("usbdjlink-not-a-disk").unwrap(),
+            id: 1,
+            path: std::path::PathBuf::from("/"),
+        };
+        assert!(volume.check().is_err());
+    }
 }

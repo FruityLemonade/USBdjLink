@@ -3,3 +3,8 @@
 __pycache__/
 *.pyc
 .claude/
+
+.superpowers/
+
+# Local build against a patched prolink clone.
+/.cargo/

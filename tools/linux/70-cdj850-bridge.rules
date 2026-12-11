@@ -1,0 +1,6 @@
+# Lets a logged-in user run cdj850-bridge link-usb without root.
+# Install: sudo cp tools/linux/70-cdj850-bridge.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload && replug the deck's USB-B cable
+# 08e4:0157 is the CDJ-850. The bridge claims only the usbb_link vendor
+# interface (5); the deck's audio and MIDI interfaces stay with ALSA.
+SUBSYSTEM=="usb", ATTR{idVendor}=="08e4", ATTR{idProduct}=="0157", MODE="0660", TAG+="uaccess"

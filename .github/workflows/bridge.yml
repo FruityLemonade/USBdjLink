@@ -1,0 +1,49 @@
+# Builds and tests the bridge on macOS, Linux and Windows.
+# Windows builds without the `lan` feature: the pinned prolink revision does not
+# compile there until patches/0002 is upstream.
+name: bridge
+
+on:
+  push:
+    paths:
+      - "src/**"
+      - "examples/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/bridge.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "examples/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/bridge.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            features: ""
+          - os: ubuntu-latest
+            features: ""
+          - os: windows-latest
+            features: "--no-default-features"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --all-targets ${{ matrix.features }}
+      - name: Test
+        run: cargo test --locked ${{ matrix.features }}
