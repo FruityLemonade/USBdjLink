@@ -8,7 +8,7 @@ Runs the `usbb_link` firmware in the emulator against a debug bridge in its
     add<TAB>device<TAB>label<TAB>path
     remove<TAB>device
 
-The check needs the emulator checkout (see tools/check_usbb_link.py) and a flash
+The check needs the cdj-850-mods and cdj-850-emulator checkouts (see tools/check_usbb_link.py) and a flash
 image built with the usbb_link mod.
 """
 
@@ -21,9 +21,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import check_usbb_link as check  # noqa: E402
+import check_usbb_link as check  # noqa: E402  (also puts cdj-850-mods/tools on sys.path)
 
-import trace_block_layer as tbl  # noqa: E402
+tbl = check.tbl
 
 GRID_TITLE = "GRID128"
 
