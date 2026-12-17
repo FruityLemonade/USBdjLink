@@ -4,6 +4,12 @@
 
 USBdjLink connects a computer to the rear USB-B port of one or more CDJ-850s. The deck shows the computer's rekordbox exports in a drive list, and you browse and play them with the deck's normal USB browser, as if a stick were plugged into the top. Two decks on the same computer can share memory cues, the Tag List and History, see each other's beat phase, and sync tempo and beats.
 
+<p align="center">
+  <img src="docs/images/connections.svg" width="800" alt="USB sticks with rekordbox exports plug into a computer running cdj850-bridge; the computer connects to each CDJ-850's rear USB-B port with a USB A-to-B cable, and optionally reaches Pro DJ Link players over Ethernet">
+</p>
+
+The sticks go into the computer, not the decks: while a deck is linked, its own top USB port is not used.
+
 It has two halves:
 
 | Part | Where it lives |
