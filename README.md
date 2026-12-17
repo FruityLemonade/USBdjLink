@@ -120,7 +120,7 @@ Use `--lan-interface en5` to pick the network interface. The bridge only listens
 
 The same build and commands work. One setup step differs from macOS:
 
-- **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. This is also how to run it on a Raspberry Pi: it has been tested on a Raspberry Pi 4, built on the Pi itself with the same `cargo build` command.
+- **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. The same steps apply on a Raspberry Pi; the bridge has been tested on a Raspberry Pi 4.
 - **Windows**: the deck's interface 5 needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, select the CDJ-850's interface 5 and install WinUSB. Do this once per deck and USB port, and leave the other interfaces alone. Allow the bridge through the firewall if you use `--lan`.
 
 On both, every mounted stick holding `PIONEER/rekordbox/export.pdb` is served (on Windows, every drive letter except the system drive), with no root or raw access. The bridge checks the stick's identity before each write.
