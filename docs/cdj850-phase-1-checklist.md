@@ -1,6 +1,6 @@
 # Phase 1 bench checklist — one physical CDJ-850
 
-Use the deck's top USB-A port to establish a known-good reference, then repeat the same actions through the rear USB-B bridge. Build 1.37 opened the library but loaded slowly and played warbled audio. The question for 1.38 is whether the same track now loads and plays cleanly, including after seeks and reconnects. [1.38 build notes and image checksum](../firmware/build/cdj850-1.38-experimental-usbb-link/BUILD.md) · [Roadmap](roadmap.md)
+Use the deck's top USB-A port to establish a known-good reference, then repeat the same actions through the rear USB-B bridge. Build 1.37 opened the library but loaded slowly and played warbled audio. The question for 1.38 is whether the same track now loads and plays cleanly, including after seeks and reconnects. [1.38 build notes and image checksum](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-builds/cdj850-1.38-experimental-usbb-link/BUILD.md) · [Roadmap](roadmap.md)
 
 ## 1. Set up and identify the run
 
@@ -42,7 +42,7 @@ git status --short
 ./target/release/cdj850-bridge link-usb --drive "PHASE1=/absolute/path/to/export.img" 2>&1 | tee "$run_dir/bridge.log"
 ```
 
-**Same physical stick on macOS.** Plug the stick into the Mac and wait for it to mount. This mode uses raw-volume read access and requires FAT media with 512-byte sectors. Choose the stick by its volume name. [Direct-stick setup](../README.md#serve-flash-drives-directly-on-macos)
+**Same physical stick on macOS.** Plug the stick into the Mac and wait for it to mount. This mode uses raw-volume read access and requires FAT media with 512-byte sectors. Choose the stick by its volume name. [Direct-stick setup](../README.md#libraries-the-bridge-can-serve)
 
 ```sh
 sudo ./target/release/cdj850-bridge link-usb 2>&1 | tee "$run_dir/bridge.log"

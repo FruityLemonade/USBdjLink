@@ -1,6 +1,6 @@
 # Handoff: USB+PC link mode with a drive-select level
 
-The drive selector is implemented for CDJ-850 MAIN 1.13. The list uses the stock three-row text serializer, and each selected export opens in the stock rekordbox browser. The bridge supplies the list over bulk USB and keeps an overlay per export. A bridge restart refreshes the list and detaches the old volume. See the [README](../README.md#play-an-export-over-the-rear-usb-b-port) for the build and emulator check and the [block layer notes](cdj850-block-layer.md#usb-b-drive-selector) for the implementation and wire protocol. Physical USB-B testing remains open.
+The drive selector is implemented for CDJ-850 MAIN 1.13. The list uses the stock three-row text serializer, and each selected export opens in the stock rekordbox browser. The bridge supplies the list over bulk USB and keeps an overlay per export. A bridge restart refreshes the list and detaches the old volume. See the [README](emulator-and-tests.md#play-an-export-over-the-rear-usb-b-port) for the build and emulator check and the [block layer notes](cdj850-block-layer.md#usb-b-drive-selector) for the implementation and wire protocol. Physical USB-B testing remains open.
 
 The original design handoff follows.
 
