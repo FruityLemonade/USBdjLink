@@ -1,6 +1,6 @@
 # Phase 3 bench checklist — timing and master handoff
 
-Use two rear USB-B sessions on the same bridge. The firmware on both decks must expose **INFO → Page 2**, Tempo Sync, Beat Sync and Quantize. Record the exact build on each deck because the 1.38 throughput result and the current sync build are separate qualification records. [Roadmap](roadmap.md) · [Sync controls](../README.md#align-beats-on-two-cdj-850s)
+Use two rear USB-B sessions on the same bridge. The firmware on both decks must expose **INFO → Page 2**, Tempo Sync, Beat Sync and Quantize. Record the exact build on each deck because the 1.38 throughput result and the current sync build are separate qualification records. [Roadmap](roadmap.md) · [Sync controls](../README.md#beat-sync)
 
 ## Capture both decks
 

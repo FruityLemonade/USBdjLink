@@ -1,6 +1,6 @@
 # Phase 2 bench checklist — shared media on two CDJ-850s
 
-Run one bridge process throughout. Connect both decks to the Mac over rear USB-B, and record each deck's analog output on a separate channel or pair of channels of the same interface. Turn off Tempo Sync and Beat Sync so the test measures media access independently of timing. [Roadmap](roadmap.md) · [Shared media setup](../README.md#share-a-library-across-usb-connected-cdj-850s)
+Run one bridge process throughout. Connect both decks to the Mac over rear USB-B, and record each deck's analog output on a separate channel or pair of channels of the same interface. Turn off Tempo Sync and Beat Sync so the test measures media access independently of timing. [Roadmap](roadmap.md) · [Shared media setup](../README.md#share-a-library-across-decks)
 
 ## Set up the run
 

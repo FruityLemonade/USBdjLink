@@ -1,253 +1,163 @@
 # USBdjLink
 
-The Rust app serves a computer-hosted rekordbox export to QEMU over NBD with `serve`, checks rear USB-B communication with `probe`, verifies a 512-byte export sector through USB-B with `read-sector`, and serves exports to the CDJ-850's USB+PC drive selector with `link` (emulator) or `link-usb` (USB cable). The bridge builds for macOS, Linux and Windows. `link-usb` can serve flash drives directly as they are plugged in.
+**Play a rekordbox library from your computer on a Pioneer CDJ-850, over a USB cable.**
 
-## Repository scope
+USBdjLink connects a computer to the rear USB-B port of one or more CDJ-850s. The deck shows the computer's rekordbox exports in a drive list, and you browse and play them with the deck's normal USB browser, as if a stick were plugged into the top. Two decks on the same computer can share memory cues, the Tag List and History, see each other's beat phase, and sync tempo and beats.
 
-This repository is the bridge application only. The CDJ-850 firmware side (the `usbb_link`, `usbb_ramdisk` and `usbb_sector` mods, their documentation and build records, and the browser patcher that builds a CDJ-850 update) lives in [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods): see its `mods/usbb_*` folders and [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md). The CDJ-850 emulator is [cdj-850-emulator](https://github.com/FruityLemonade/cdj-850-emulator).
+It has two halves:
 
-The commands below, and the check scripts in `tools/`, expect both checkouts next to this one (`../cdj-850-mods`, `../cdj-850-emulator`). Set `CDJ_MODS` and `CDJ_EMULATOR` to use other locations; `CDJ850_EMU_DIR` is still accepted for the emulator. A script exits with a message when a checkout is missing.
+| Part | Where it lives |
+| --- | --- |
+| **The bridge** (`cdj850-bridge`), a small command-line app for macOS, Linux and Windows | This repository |
+| **The `usbb_link` firmware mod** for the CDJ-850 | [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods), and in both builds of the [CDJ-850 firmware patcher](https://fruitylemonade.github.io/cdj-850-mods/) |
 
-## Browse and play a computer-hosted export
+> [!WARNING]
+> USBdjLink has been tested with real CDJ-850s, from macOS and from Linux on a Raspberry Pi 4. The Windows build has not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you.
 
-Run these commands from the USBdjLink project folder. Set `CDJ_EMULATOR` to the emulator checkout in each terminal that runs its tools. Start with a legacy rekordbox Device Library export whose root contains `PIONEER/rekordbox/export.pdb`, the analysis tree, and the audio files. Use the existing raw FAT stick image if the emulator setup already made one.
+## What you need
 
-```sh
-export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
-"$CDJ_EMULATOR/.venv/bin/python" "$CDJ_EMULATOR/scripts/media/make_usb_image.py" \
-  /path/to/export /tmp/cdj850-export.img 256
-cargo run --locked -- serve /tmp/cdj850-export.img
-```
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (Standard or Experimental build; both include the link).
+- A USB A-to-B cable for each deck (a printer-style cable).
+- A computer with macOS, Linux or Windows.
+- A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
 
-The Rust server is useful on an emulator checkout that builds QEMU without its tools. If `qemu-nbd` is available, it can serve the same image at the same address.
+## Quick start
 
-```sh
-qemu-nbd --persistent --shared=4 --read-only --format=raw \
-  --bind=127.0.0.1 --port=10809 /tmp/cdj850-export.img
-```
+### 1. Install the firmware
 
-The emulator binary also has QEMU's embedded NBD server. To use it, run a second QEMU process with an empty machine, then start the server from its monitor. In the deck launch command below, use `nbd://127.0.0.1:10809/export` for this named export.
+Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose **Standard**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
 
-```sh
-"$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M none -nodefaults -display none -monitor stdio \
-  -drive if=none,id=export,format=raw,file=/tmp/cdj850-export.img,readonly=on
-```
+### 2. Build the bridge
 
-```text
-(qemu) nbd_server_start 127.0.0.1:10809
-(qemu) nbd_server_add export
-```
-
-In another terminal, launch the deck. Replace the flash path with a build containing `waveform` and `bpm_decimals` to check the mods. QEMU takes all guest writes in a disposable overlay, so the deck can open files for update while Rust serves the original read-only image over [NBD](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md).
+There are no prebuilt downloads yet. Install Rust from [rustup.rs](https://rustup.rs/), then:
 
 ```sh
-"$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 \
-  -drive "if=pflash,format=raw,file=$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin,snapshot=on" \
-  -drive if=none,id=export,format=raw,file=nbd://127.0.0.1:10809/,snapshot=on \
-  -device usb-storage,drive=export,port=1
-```
-
-Select **USB**, use the rotary encoder to open a playlist and load a track, then use **PLAY/PAUSE** and **CUE**. For audible output on macOS, set `CDJ_DSP_AUDIO=1:3000:150:450` and add `-audio coreaudio` to QEMU. Check **INFO** for the waveform and the grid BPM. A track with a fractional or variable grid BPM makes it easy to tell whether `bpm_decimals` is following the grid. Check beat markers in the waveform's close or mid zoom.
-
-## Probe the rear USB-B port
-
-```sh
-cargo run --locked -- probe
-```
-
-Start a fresh deck with `CDJ_USBF_HOST=27020` and press **PC**. The app asks the emulator's USB host relay to send a real control transfer to the guest firmware. Success prints `Verified CDJ-850 USB-B GET_DESCRIPTOR round trip (08e4:0157)`.
-
-```sh
-CDJ_USBF_HOST=27020 CDJ850_PANEL_SCRIPT=3000:pc:300 \
-  "$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
-  -icount shift=5,sleep=off \
-  -drive "if=pflash,format=raw,file=$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin,snapshot=on"
-```
-
-## Read sector 0 through the rear USB-B port
-
-The firmware mods live in cdj-850-mods (`mods/usbb_sector`, see [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md)). The mod tools run from that checkout and read the stock flash from the emulator's `extract/` folder.
-
-Build a separate emulator flash with the `usbb_sector` firmware mod for CDJ-850 MAIN 1.13. Use the same raw export image as for the NBD setup.
-
-```sh
-export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
-export CDJ_MODS="$HOME/Documents/cdj-850-mods"
-(
-  cd "$CDJ_MODS"
-  python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
-    /tmp/usbdjlink-sector-flash.bin usbb_sector
-)
-cargo run --locked -- read-sector /tmp/cdj850-export.img
-```
-
-With the Rust app listening, start the emulated deck in a second terminal. The panel script presses **PC** so the deck enumerates over its rear port.
-
-```sh
-CDJ_USBF_HOST=27020 CDJ850_PANEL_SCRIPT=6000:pc:300 \
-  "$CDJ_EMULATOR/qemu-build-eb/qemu-system-sh4eb" -M cdj850 -display none -monitor none -serial none \
-  -icount shift=5,sleep=off \
-  -drive if=pflash,format=raw,file=/tmp/usbdjlink-sector-flash.bin,snapshot=on
-```
-
-A successful run prints `Verified all 512 bytes of export sector 0 through the CDJ-850 USB-B port`.
-
-The app reads the first 512 bytes of the export image and sends them over endpoint 0 using vendor request `0x5a` (`bmRequestType=0x40`). The guest firmware receives the sector in RAM. The app requests the same bytes back (`bmRequestType=0xc0`) and exits successfully only if all 512 bytes match. Both requests use zero for `wValue` and `wIndex`, and 512 for `wLength`. The app and QEMU use the existing loopback UDP control relay. This exercises the port and guest firmware in PC mode. FAT mounting and playback over USB-B are later steps.
-
-## Play an export over the rear USB-B port
-
-Build an emulator flash with the `usbb_link` firmware mod for CDJ-850 MAIN 1.13. Press **USB** and **PC** together to open the drive list. A second press within 250 ms counts as the same gesture, and a key that drops out of the panel frames for less than 60 ms still counts as held. Turn and push the rotary selector to mount an export as drive `C` and open its stock rekordbox browser. **BACK** at the export's top menu returns to the drive list. Press **USB** alone or repeat **USB+PC** to restore USB-A host mode. The check script exercises two exports and also tests boot, USB-A browsing and stock PC mode.
-
-```sh
-export CDJ_EMULATOR="$HOME/Documents/cdj-850-emulator"
-export CDJ_MODS="$HOME/Documents/cdj-850-mods"
-(
-  cd "$CDJ_MODS"
-  python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
-    /tmp/usbdjlink-link-flash.bin usbb_link usbb_link_irq usbb_link_source usbb_link_keys \
-    usbb_link_display usbb_phase_display usbb_phase_tx \
-    usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_tempo_flash \
-    usbb_save_cue usbb_delete_cue usbb_store_memory_cue \
-    usbb_remove_memory_cue usbb_remove_legacy_cue usbb_record_history usbb_prepare_toggle
-  python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
-)
-cargo build --locked
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_link.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-```
-
-`tools/check_usbb_shared_media.py` copies the stick it is given, saves and deletes cues on two decks, verifies that only the track's `ANLZ0000.DAT` changed, and restarts the bridge to confirm the cues persist. Its source image stays untouched.
-
-`tools/check_usb_hotplug.py` (like every check script, it also needs `CDJ_MODS`, which supplies `trace_block_layer.py`) uses the same flash and map. It inserts sticks into an empty selector, ejects a source above the highlighted one, pulls the playing source and reinserts a stick under a reused BSD device name. The test drives the debug bridge's `fixture` command, where stdin lines stand in for Disk Arbitration events.
-
-```sh
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usb_hotplug.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-```
-
-To drive the emulator yourself, start the bridge and boot the deck with this flash and `CDJ_USBF_HOST=27020`. Both bridge commands accept up to eight images. An unnamed image uses its FAT volume label, with the file stem as a fallback. A folder holding an export works in place of an image: the bridge presents it as a read-only FAT32 volume, so cue edits and History stay in bridge memory.
-
-```sh
-cargo run --locked -- link /tmp/cdj850-export.img --drive 'SECOND SET=/tmp/second-export.img'
-```
-
-Point `GUI_QEMU` at a current CDJ-850 QEMU build when running the emulator check. It needs vendor bulk endpoints on USB-B and a fresh USB-A attach event when the controller returns to host mode. See the [block layer notes](docs/cdj850-block-layer.md#usb-b-drive-selector) for the updated wire protocol.
-
-### Share a library across USB-connected CDJ-850s
-
-Run one bridge process for the library, then connect each CDJ-850's rear USB-B port to the same computer and press **USB+PC** on each deck. Use the same `usbb_link` firmware you use for one deck.
-
-```sh
-cargo run --locked --release -- link-usb /tmp/cdj850-export.img
-```
-
-Each deck can independently browse, load and play from the same export, and can join or leave while another deck is playing. **MEMORY** and **DELETE** share saved memory cues and loops live, and the bridge writes them to the track's `PIONEER/USBANLZ/.../ANLZ0000.DAT` as a CDJ-850 does on USB-A. That write is one coordinated bridge write per export, never a deck's raw FAT write; the source is no longer read-only. A read-only image or stick is served read-only and the bridge warns that edits stay in memory. Played markers remain session-shared, hot cues are unchanged, and every other block write stays in each deck's temporary overlay.
-
-**TAG TRACK** shares one Tag List per export, as linked NXS2 players share one per storage device. A track tagged or removed on one deck appears on the others, an open **TAG LIST** view updates in place, and a deck that connects later receives the current list. A deck applies changes from the others while its browser is open, which is when the stock Tag List can change, and catches up when you next open it. Like the stock list, it lives in memory and is cleared when the bridge stops. Adding a whole folder with one press is not shared yet.
-
-Every deck still writes its own History into its overlay, as on USB-A. The bridge also keeps one History for the whole set, in play order across all decks, and skips a track that repeats the previous entry. It appends this to the export's `PIONEER/rekordbox/export.pdb` as a `HISTORY nnn` playlist, starting a new one for each bridge run, so rekordbox can import the set as it does a stock player's History. The bridge reserves free pages in `export.pdb` when it opens a writable export, so the file never grows while decks have it mounted. When those pages run out, or on a read-only source, the set's History stays in bridge memory and the bridge prints a warning.
-
-### Compare beat phase on two CDJ-850s
-
-Connect both decks to the same bridge process and play two tracks with rekordbox beat grids. On either deck, press **INFO** and turn the rotary selector to **Page 2**. The bottom dot-matrix row shows two bars of your deck's scrolling beat grid, and the red strip below it shows two bars of the other deck's grid. The wider markers are downbeats. The center tick in the bottom row marks the current playback instant. If the other deck pauses or its timing expires, the red strip clears and the local grid stays visible. In the experimental build, **UTILITY → PHASE METER** enables or disables the page.
-
-The emulator uses a separate relay port for each deck. Pass both ports to one bridge, using the corresponding `CDJ_USBF_HOST` in each deck's environment.
-
-```sh
-cargo run --locked -- link --port 27020 --port 27021 /tmp/cdj850-export.img
-```
-
-The two-deck check verifies the dot-matrix and red-strip packets through the emulated panel link, as well as INFO navigation and peer pause, resume, and disconnect.
-
-```sh
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_phase.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-```
-
-### Match tempo on two CDJ-850s
-
-Play rekordbox-analyzed tracks on both linked decks. On the deck you want to follow, hold **BEAT SELECT** and tap **TEMPO**. The other deck's tempo fader sets the reference. **INFO → Page 2** shows `TEMPO SYNC` while the follower is tracking the reference. Choose a tempo range on the follower that covers the required pitch.
-
-Repeat **BEAT SELECT + TEMPO** to turn sync off. While the bridge keeps the follower's role, the deck holds its last synced tempo even if the master stops sending timing, for example in the last moments of its track. It exits sync after 1.5 seconds without a valid reference once that role is gone. If the fader is away from the applied pitch, the deck shows `MATCH FADER` and holds that speed until the fader crosses it.
-
-```sh
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_tempo.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-```
-
-### Align beats on two CDJ-850s
-
-Hold **BEAT SELECT** and tap **INFO** on the follower to start Beat Sync. You can also use this chord while Tempo Sync is active to switch between the two modes. INFO Page 2 shows `BEAT ALIGN` while the beats converge and `BEAT SYNC` when they settle.
-
-When Beat Sync engages during playback, the follower snaps forward or backward to the nearest position on its beat grid that matches the master's beat phase. The jump uses buffered audio. The bar positions can stay different, and INFO Page 2 still shows each deck's downbeats. Once the beats line up, a small speed bend tracks the remaining timing error. Cueing, scratching, reverse, and local loops suspend correction until normal forward playback resumes.
-
-A jog nudge during playback switches the follower to **Tempo Sync**. The wheel applies the stock bend, your timing adjustment stays in place, and the deck keeps following the master's BPM. INFO Page 2 shows `TEMPO SYNC`. Press **BEAT SELECT + INFO** again to snap back to the nearest matching beat.
-
-Beat Sync never bends the follower's tempo to chase a jump. If either deck jumps off the beat grid while Beat Sync is engaged, for example with an off-beat Hot Cue, a loop that is not a whole number of beats, a loop exit, REV or a scratch, the follower switches to **Tempo Sync** at the master's tempo and keeps the new offset. Jumps by whole beats, such as quantized Hot Cues, whole-beat loops and Slip returns, keep Beat Sync. Press **BEAT SELECT + INFO** to snap back to the nearest matching beat.
-
-With **Beat Sync** and **Quantize** on, press **PLAY** on the cued or paused follower to start at the next matching beat phase on the master. A cue on a beat starts on the next usable master beat. Press PLAY again before the start to cancel. A cue or track change also cancels the queued start. If the master clock is unavailable when you press PLAY or drops before the scheduled beat, the deck starts normally from the cue or paused position.
-
-When the master pauses or finishes its track, its playing follower automatically takes over at its current speed in either Beat Sync or Tempo Sync. This includes a follower you just nudged. **INFO → Page 2** shows `SYNC MASTER`. If the fader is away from the held speed, move it across that setting to take local control. The new master keeps its role if the former master resumes.
-
-The two-deck checks use QEMU's real-time clock mode. The alignment check exercises snaps in both directions, checks for sustained lock within one eighth of a beat while the downbeats remain offset, and verifies that a jog nudge leaves the follower in Tempo Sync until Beat Sync is re-engaged. The transport check exercises queued Play with and without clock loss, a pause handoff after a jog nudge, and a handoff at natural track end. Pass `--work-dir` to retain the logs and panel captures.
-
-```sh
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_beat.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-"$CDJ_EMULATOR/.venv/bin/python" tools/check_usbb_sync_transport.py \
-  --flash /tmp/usbdjlink-link-flash.bin --map /tmp/usbb_link_payload.map
-```
-
-### Serve flash drives directly on macOS
-
-Build the bridge, then run the compiled binary with `sudo` for read access to the raw USB volumes. You can start with no sticks plugged in.
-
-```sh
+git clone https://github.com/FruityLemonade/USBdjLink.git
+cd USBdjLink
 cargo build --locked --release
+```
+
+The app is now at `target/release/cdj850-bridge` (`cdj850-bridge.exe` on Windows). Linux and Windows need one extra step the first time; see [Linux and Windows](#linux-and-windows).
+
+### 3. Start it
+
+Plug a stick with your rekordbox export into the computer and run:
+
+```sh
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-Connect each deck's rear USB-B port and press **USB+PC** on each. Plug sticks holding a legacy rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) into the Mac. FAT32 and FAT16 sticks with 512-byte sectors are read raw, which is what needs `sudo`. exFAT and Mac OS Extended (HFS+) sticks are read through their macOS mount point and served to the deck as a FAT32 volume built from their files; files of 4 GiB or more are left out. On every format, memory cues and History are saved to the stick. The current `usbb_link` firmware refreshes each deck's selector as macOS mounts or ejects sticks. With older drive-selector firmware, leave and reenter USB+PC mode to reload the list. The bridge can stay running either way.
+You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
 
-The deck mounts one source at a time. Return to the selector with **BACK** from the top-level rekordbox menu before ejecting the active stick. If the active stick disappears, the updated firmware returns to the selector; if it was playing, Browse reopens by itself once the next stick finishes mounting. Saving a memory cue or loop writes the track's ANLZ file on the stick through the macOS mount point; the bridge rechecks the disk's media ID and mount path before each write. Stop the bridge and eject the stick before removing it.
+```sh
+./target/release/cdj850-bridge link-usb /path/to/export-folder
+```
 
-Add `--auto-usb` when combining automatic detection with explicit images, for example `sudo ./target/release/cdj850-bridge link-usb --auto-usb /tmp/cdj850-export.img`. Images and sticks share the eight-entry selector.
+### 4. Play
 
-### Run the bridge on Linux or Windows
+1. Connect the deck's rear **USB-B** port to the computer.
+2. Press **USB** and **PC** together. The deck shows a list of the bridge's drives.
+3. Turn the rotary selector to an export and push it. The normal rekordbox browser opens.
+4. Load and play tracks as usual.
 
-`cargo build --locked --release` builds the same commands on Linux and Windows. Two steps differ from macOS:
+**BACK** at the export's top menu returns to the drive list. Press **USB** alone, or **USB+PC** again, to go back to the top USB port. Stop the bridge and eject a stick on the computer before pulling it.
 
-- **Linux:** the deck needs a udev rule so the bridge can claim its link interface without root. Install [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) and replug the deck. The kernel configures the deck itself, and ALSA keeps its audio and MIDI interfaces.
-- **Windows:** interface 5 of the deck needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, pick the CDJ-850's interface 5 and install WinUSB. This is needed once per deck and USB port. Leave the other interfaces on their Windows drivers.
+## Features
 
-With `link-usb` and no exports, or with `--auto-usb`, the bridge serves every mounted stick that holds `PIONEER/rekordbox/export.pdb`. On Linux that includes any mount of a block device on a USB bus. On Windows it includes any removable or fixed drive letter other than the system drive. The bridge checks for new sticks once a second. Every file system is read through its mount and served to the deck as a FAT32 volume built from its files, so no raw access or root is needed. Files of 4 GiB or more are left out. Memory cues and History are written through the mount. The bridge checks the device (Linux) or volume serial number (Windows) before each write.
+### Libraries the bridge can serve
 
-`--lan` works on both. On Windows, allow the bridge through the firewall when asked. A Windows build with LAN support needs [patches/0002](patches/0002-Build-on-Windows-Unix-only-volume-helpers-fall-back.patch) applied to prolink until the upstream crate builds on Windows. Without it, use `--no-default-features`. Neither platform has been run against a deck yet; CI only builds them and runs the tests.
+| Source | Notes |
+| --- | --- |
+| USB sticks plugged into the computer | Found automatically. FAT32, FAT16, exFAT and Mac OS Extended (HFS+) on macOS; any mounted file system on Linux and Windows. |
+| A folder holding an export | Served read-only, so cue edits and History stay in the bridge's memory. |
+| A FAT disk image | Useful for testing. |
+| Media in Pro DJ Link players on the network | With `--lan`; see [LAN players](#browse-a-lan-players-stick). |
+
+Up to eight drives appear in each deck's list at once. Files of 4 GiB or more are left out of sticks that are not FAT. Add `--auto-usb` to serve plugged-in sticks alongside named images or folders, and `--drive 'NAME=PATH'` to give a drive its own name in the list; otherwise it uses the volume label.
+
+### Share a library across decks
+
+Connect every CDJ-850 to the same computer and press **USB+PC** on each. One bridge serves them all, and decks can join or leave while another is playing.
+
+- **Memory cues and loops** saved with **MEMORY** or removed with **DELETE** show up on the other decks straight away, and are written to the track's analysis file on the stick, the same way a CDJ-850 saves them on its top port. You see them later on USB-A or in rekordbox. Hot cues are not changed.
+- **Tag List**: one list per export, shared live, as linked NXS2 players do. Like the stock list it is cleared when the bridge stops. Adding a whole folder with one press is not shared yet.
+- **History**: each deck keeps its own, as usual, and the bridge also writes one History for the whole set, in play order across all decks, to the export as a `HISTORY nnn` playlist that rekordbox can import.
+- **Played markers** (`*` in the browser, with the Browse mod) are shared for the session.
+
+On a read-only source these edits stay in the bridge's memory, and it prints a warning.
+
+### Beat phase meter
+
+Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off.
+
+### Tempo Sync
+
+On the deck you want to follow the other, hold **BEAT SELECT** and tap **TEMPO**. It now matches the other deck's tempo, and INFO Page 2 shows `TEMPO SYNC`. Pick a tempo range on the follower that covers the pitch it needs. Press **BEAT SELECT + TEMPO** again to turn sync off.
+
+If the fader is away from the synced speed when sync ends, the deck shows `MATCH FADER` and holds the speed until you move the fader across it.
+
+### Beat Sync
+
+Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
+
+- **Nudging the jog** switches the follower to Tempo Sync and keeps your adjustment. **BEAT SELECT + INFO** snaps back to the beat.
+- **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
+- **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
+- **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. Press PLAY again before that beat to cancel.
+- **Master handoff**: when the master pauses or ends its track, a playing follower takes over as master (`SYNC MASTER`) at its current speed.
 
 ### Browse a LAN player's stick
 
-Add `--lan` to either bridge command to list the USB and SD media of Pro DJ Link players on the network, such as a CDJ-2000 or an XDJ-1000, in each 850's selector as `USB at PLAYER2` or `SD at PLAYER2`. Use `--lan-interface en5` to pick the network interface instead of guessing. The bridge only listens for players and reads their media over NFS; it never announces itself, so it cannot take a player number. A player's stick is read-only: cue edits and History made on the 850 stay in bridge memory.
+Add `--lan` to list the USB and SD media of Pro DJ Link players on the same network, such as a CDJ-2000 or XDJ-1000, in each CDJ-850's drive list as `USB at PLAYER2` or `SD at PLAYER2`.
 
 ```sh
 sudo ./target/release/cdj850-bridge link-usb --auto-usb --lan
 ```
 
-Players export their media without sharing a directory listing, so the bridge builds each drive from the files that `export.pdb` names: audio, analysis and artwork. Other files on the stick are not visible. The bridge checks each mounted slot every 3 seconds and replaces the drive when the stick is ejected or its export changes. This has run only in the emulator against a loopback NFS server (`tools/check_usbb_lan.py`), not yet against a physical player.
+Use `--lan-interface en5` to pick the network interface. The bridge only listens; it never joins the network as a player. A player's media is read-only, and only the files its `export.pdb` names (music, analysis, artwork) are visible. Ejecting the stick on the player removes it from the list within a few seconds. This has so far run only in the emulator against a simulated player.
 
-LAN support uses [prolink](https://github.com/usr-ein/prolink), which is GPL-3.0-only, so a bridge built with it is distributed under GPL-3.0. `cargo build --no-default-features` builds the bridge without LAN support under GPL-2.0-or-later.
+## Linux and Windows
 
-## Design for playback over USB-B
+The same build and commands work. One setup step differs from macOS:
 
-1. **Keep the FAT volume and switch its backing transport.** The current browser resolves tracks through `export.pdb` and loads their analysis and audio through the same mounted filesystem. The block I/O adapter is the volume's driver function at `vol+0x18`, the stock SCSI dispatcher `0x0C01D2BC`. Both FAT and HFS+ read through it. A payload driver can mount the USB-B medium as drive `C` by replaying the stock attach sequence in `usbh_msc_attach_drive` (`0x0C01CC54`), so the stock USB source UI works unchanged. The 850 stays electrically in USB device mode. The `usbb_ramdisk` mod checks this in the emulator. With USB-A empty, it mounts a FAT image from RAM as drive `C` through a payload driver, and the deck selects USB, loads and plays from it. See [the block layer notes](docs/cdj850-block-layer.md) for the addresses, the mount sequence and how to rerun the check.
-2. **Extend the sector proof to a deck-initiated read transport.** Both ports share one USB controller. On **USB+PC**, the mod switches it to the rear port and keeps the deck in player mode. The mod adds vendor interface 5 with bulk OUT `0x04` and bulk IN `0x85`. After the app's hello on EP0, the deck sends its catalogue and NBD requests on bulk IN, and the replies come back on bulk OUT. The `link-usb` command uses the same protocol over a cable through [nusb](https://github.com/kevinmehall/nusb).
-3. **Mount and exercise native playback.** Feed the same image used by the NBD setup to the USB-B implementation. Preserve `PQTZ` and the waveform tags in `ANLZ` files byte for byte. `bpm_decimals` uses the firmware's current grid beat and pitch. The waveform mod gets its moving detail from decoded PCM and uses analysis for fallback and beat markers. Match the same playlist, loaded title, BPM, waveform and cue position in both runs. The bridge keeps ordinary firmware writes in a disposable overlay for each deck; the shared memory-cue ANLZ write is the one coordinated source write.
-4. **Measure random reads.** Start with 8 KiB reads and verify a memory cue jump and repeated jog seeks. Record load time, cue time and audio underruns. Test disconnect during a read and a clean remount. Profile the resulting firmware workload with the SH7263 cache model. Then repeat these on the physical deck with `link-usb`.
+- **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. The same steps apply on a Raspberry Pi; the bridge has been tested on a Raspberry Pi 4.
+- **Windows**: the deck's interface 5 needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, select the CDJ-850's interface 5 and install WinUSB. Do this once per deck and USB port, and leave the other interfaces alone. Allow the bridge through the firewall if you use `--lan`.
 
-The first USB-B playback milestone is a title from a computer-hosted playlist loaded, played and cued using the deck's controls, with the grid BPM and waveform visible. LAN integration can use the same host-side media backend after that milestone.
+On both, every mounted stick holding `PIONEER/rekordbox/export.pdb` is served (on Windows, every drive letter except the system drive), with no root or raw access. The bridge checks the stick's identity before each write.
 
-## Open-source components and prior work
+A Windows build with LAN support needs [patches/0002](patches/0002-Build-on-Windows-Unix-only-volume-helpers-fall-back.patch) applied to prolink until the upstream crate builds on Windows. Without it, build with `cargo build --locked --release --no-default-features`.
 
-- **rekordbox exports and fixtures.** Keep real rekordbox exports intact. The repository's fixture builder already uses [baken](https://github.com/M-Igashi/baken), which can write the conventional Device Library and reuse existing analysis files. This provides a way to generate test exports with a known grid and cue positions.
-- **LAN integration.** [prolink](https://github.com/usr-ein/prolink) has Rust implementations of discovery, virtual-player behavior, dbserver and NFS. Its `prolink-rekordbox` crate also reads the library and analysis files independently of the deck. The bridge uses its discovery, NFS client and library reader for `--lan`, and its NFS server as the loopback player in `tools/check_usbb_lan.py`. Its server support can later advertise a computer-hosted export to LAN players.
-- **USB device implementation.** Keep the 850's existing enumeration and use the Linux [R8A66597 gadget driver](https://github.com/torvalds/linux/blob/master/drivers/usb/gadget/udc/r8a66597-udc.c) as a reference for pipe and FIFO behavior. Use the SH7263 register offsets already implemented by the emulator.
-- **USB Link Export precedent.** Pioneer shipped [USB Link Export on the CDJ-2000NXS2](https://www.pioneerdj.com/en/news/2016/cdj-2000nxs2-driver-update/). A descriptor and traffic capture from that setup could help identify the transport. Pioneer’s release note establishes the feature but provides no specification for the USB protocol or CDJ-850 compatibility.
+## Troubleshooting
+
+- **The drive list says `NO DEVICE`.** The bridge is not running or cannot reach the deck. On Linux check the udev rule, on Windows the WinUSB driver.
+- **A stick does not appear.** It needs a rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) at its root. On macOS, FAT sticks need `sudo`. With old drive-selector firmware, leave and re-enter USB+PC to reload the list.
+- **I want to eject the stick I'm playing from.** Press **BACK** at the export's top menu first, then eject it on the computer. If a playing stick disappears, the deck returns to the drive list and reopens the browser when the next one mounts.
+- **Cue edits did not stick.** The source is read-only (a folder, a LAN player, or a read-only image). The bridge prints a warning when that is the case.
+
+## How it works
+
+The firmware mod adds a small vendor interface to the deck's rear USB port and, on **USB+PC**, switches the deck's single USB controller to that port while keeping it a player. The deck asks the bridge for its list of drives, then mounts the one you pick as its normal USB drive. Every sector the deck's own file system code reads is sent to the bridge as a block request, and the bridge answers it from the stick, folder or image. The deck's writes go to a temporary copy per deck, except for memory cues and History, which the bridge writes to the source itself. The same link carries each deck's beat timing, which the bridge relays to the others for the phase meter and sync.
+
+More detail: [How USBdjLink works](docs/how-it-works.md) · [Wire protocol and firmware notes](docs/cdj850-block-layer.md) · [Pro DJ Link integration plan](docs/pro-dj-link-integration.md)
+
+## Development
+
+- [Running against the emulator](docs/emulator-and-tests.md): every bridge command, how to boot an emulated deck with the link firmware, and the check scripts in `tools/`.
+- [Roadmap](docs/roadmap.md) and the phase checklists in `docs/`.
+- `cargo test --locked` runs the unit tests. CI builds and tests on macOS, Linux and Windows.
+
+The firmware side (`usbb_link`, `usbb_ramdisk`, `usbb_sector` and their build notes) is in [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods): see its `mods/usbb_*` folders and [docs/usbb-link-firmware.md](https://github.com/FruityLemonade/cdj-850-mods/blob/main/docs/usbb-link-firmware.md).
+
+## Related projects
+
+| Project | What it is |
+| --- | --- |
+| [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods) | Firmware mods for the CDJ-850 and CDJ-350, and the CDJ-850 browser patcher |
+| [cdj-350-mods](https://github.com/FruityLemonade/cdj-350-mods) | The CDJ-350 browser patcher |
+| [cdj-850-emulator](https://github.com/FruityLemonade/cdj-850-emulator) | Emulator for the CDJ-850, CDJ-350 and CDJ-400, used to develop and test the mods and this bridge |
+
+## Licence
+
+The bridge is GPL-2.0-or-later. LAN support uses [prolink](https://github.com/usr-ein/prolink), which is GPL-3.0-only, so a bridge built with it (the default) is distributed under GPL-3.0. `cargo build --no-default-features` builds it without LAN support under GPL-2.0-or-later.
+
+USBdjLink is an unofficial project and is not affiliated with Pioneer DJ or AlphaTheta.
