@@ -10,6 +10,10 @@
 //! on a USB bus in sysfs. Windows: a drive letter of a removable or fixed
 //! (USB hard drive) volume other than the system drive. On both, only volumes
 //! holding a rekordbox `export.pdb` are offered.
+//!
+//! A stick can be mounted more than once, by a desktop session and an automount
+//! rule for instance, and not every mount point need be readable by this user.
+//! It is served from the first one whose library can be reached.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
@@ -71,8 +75,49 @@ impl Volume {
     }
 }
 
-fn has_export(path: &Path) -> bool {
-    PDB_PATHS.iter().any(|pdb| path.join(pdb).is_file())
+/// Whether the rekordbox library under `path` can be reached, or why not.
+fn library(path: &Path) -> Result<(), String> {
+    let mut reason = format!("no {}", PDB_PATHS[0]);
+    for pdb in PDB_PATHS {
+        match std::fs::metadata(path.join(pdb)) {
+            Ok(meta) if meta.is_file() => return Ok(()),
+            Err(error) if error.kind() != ErrorKind::NotFound => reason = error.to_string(),
+            _ => {}
+        }
+    }
+    Err(reason)
+}
+
+/// What is being served: device -> (identity, path).
+type Served = HashMap<String, (Identity, PathBuf)>;
+
+fn is_served(served: &Served, stick: &Found) -> bool {
+    served
+        .get(&stick.device)
+        .is_some_and(|(identity, path)| identity == &stick.identity && path == &stick.path)
+}
+
+/// One usable mount per device, and the mounts of devices that have none, with
+/// the reason. The mount being served stays the choice while it is usable.
+fn select(
+    mut mounted: Vec<Found>,
+    served: &Served,
+    usable: impl Fn(&Path) -> Result<(), String>,
+) -> (Vec<Found>, Vec<(Found, String)>) {
+    mounted.sort_by_key(|stick| !is_served(served, stick));
+    let mut chosen: Vec<Found> = Vec::new();
+    let mut skipped = Vec::new();
+    for stick in mounted {
+        if chosen.iter().any(|other| other.device == stick.device) {
+            continue;
+        }
+        match usable(&stick.path) {
+            Ok(()) => chosen.push(stick),
+            Err(reason) => skipped.push((stick, reason)),
+        }
+    }
+    skipped.retain(|(stick, _)| !chosen.iter().any(|other| other.device == stick.device));
+    (chosen, skipped)
 }
 
 /// Watch for rekordbox sticks being mounted and removed.
@@ -82,15 +127,34 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
         .name("usb volume scan".into())
         .spawn(move || {
             platform::quiet_errors();
-            // device -> (identity, path) of what is being served.
-            let mut served: HashMap<String, (Identity, PathBuf)> = HashMap::new();
-            // Sticks that failed to open, not retried until they change.
-            let mut failed: HashMap<String, Identity> = HashMap::new();
+            let mut served = Served::new();
+            // Mounts that failed to open, not retried until they change.
+            let mut failed: HashMap<PathBuf, Identity> = HashMap::new();
+            // Mounts reported as skipped, and why, so each is logged once.
+            let mut reported: HashMap<PathBuf, (Identity, String)> = HashMap::new();
             loop {
-                let found: Vec<Found> = platform::scan()
-                    .into_iter()
-                    .filter(|stick| has_export(&stick.path))
-                    .collect();
+                let mut mounted = platform::scan();
+                failed.retain(|path, identity| {
+                    mounted
+                        .iter()
+                        .any(|stick| &stick.path == path && &stick.identity == identity)
+                });
+                mounted.retain(|stick| failed.get(&stick.path) != Some(&stick.identity));
+                let (found, skipped) = select(mounted, &served, library);
+                let mut now = HashMap::new();
+                for (stick, reason) in skipped {
+                    let entry = (stick.identity, reason);
+                    if reported.get(&stick.path) != Some(&entry) {
+                        eprintln!(
+                            "Skipping {} at {}: {}",
+                            stick.device,
+                            stick.path.display(),
+                            entry.1
+                        );
+                    }
+                    now.insert(stick.path, entry);
+                }
+                reported = now;
                 let gone: Vec<String> = served
                     .iter()
                     .filter(|(device, (identity, path))| {
@@ -108,15 +172,8 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
                         return;
                     }
                 }
-                failed.retain(|device, identity| {
-                    found
-                        .iter()
-                        .any(|stick| &stick.device == device && &stick.identity == identity)
-                });
                 for stick in found {
-                    if served.contains_key(&stick.device)
-                        || failed.get(&stick.device) == Some(&stick.identity)
-                    {
+                    if served.contains_key(&stick.device) {
                         continue;
                     }
                     let volume = Volume {
@@ -138,7 +195,7 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
                         }
                         Err(error) => {
                             eprintln!("USB volume {}: {error}", stick.device);
-                            failed.insert(stick.device, stick.identity);
+                            failed.insert(stick.path, stick.identity);
                         }
                     }
                 }
@@ -150,6 +207,74 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
 
 fn identity_at(path: &Path) -> Option<Identity> {
     platform::identity_at(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESKTOP: &str = "/media/dj/FABI";
+    const RULE: &str = "/media/usb/sda1";
+
+    fn mount(device: &str, path: &str) -> Found {
+        Found {
+            device: device.into(),
+            path: path.into(),
+            label: "FABI".into(),
+            file_system: "vfat".into(),
+            identity: Identity {
+                source: format!("/dev/{device}"),
+            },
+        }
+    }
+
+    fn paths(found: &[Found]) -> Vec<&str> {
+        found.iter().map(|stick| stick.path.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn unreadable_first_mount_falls_back_to_the_second() {
+        let mounted = vec![mount("sda1", DESKTOP), mount("sda1", RULE)];
+        let (chosen, skipped) = select(mounted, &Served::new(), |path| {
+            if path == Path::new(RULE) {
+                Ok(())
+            } else {
+                Err("denied".into())
+            }
+        });
+        assert_eq!(paths(&chosen), [RULE]);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn a_stick_is_chosen_once_and_keeps_the_mount_being_served() {
+        let mounted = vec![mount("sda1", DESKTOP), mount("sda1", RULE)];
+        let (chosen, _) = select(mounted.clone(), &Served::new(), |_| Ok(()));
+        assert_eq!(paths(&chosen), [DESKTOP]);
+        let identity = mounted[1].identity.clone();
+        let served = Served::from([("sda1".into(), (identity, RULE.into()))]);
+        let (chosen, _) = select(mounted, &served, |_| Ok(()));
+        assert_eq!(paths(&chosen), [RULE]);
+    }
+
+    #[test]
+    fn a_stick_without_a_usable_mount_is_reported() {
+        let mounted = vec![mount("sda1", DESKTOP), mount("sda1", RULE)];
+        let (chosen, skipped) = select(mounted, &Served::new(), |_| Err("denied".into()));
+        assert!(chosen.is_empty());
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(skipped[0].1, "denied");
+    }
+
+    #[test]
+    fn library_is_found_or_says_why_not() {
+        let dir = std::env::temp_dir().join(format!("usbdjlink-library-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("PIONEER/rekordbox")).unwrap();
+        assert_eq!(library(&dir), Err(format!("no {}", PDB_PATHS[0])));
+        std::fs::write(dir.join(PDB_PATHS[0]), b"").unwrap();
+        assert_eq!(library(&dir), Ok(()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -257,11 +382,7 @@ mod platform {
             let Some(device) = usb_device(&mount.source) else {
                 continue;
             };
-            // A device mounted twice: keep the first mount point.
             let source = device.to_string_lossy().into_owned();
-            if found.iter().any(|stick| stick.identity.source == source) {
-                continue;
-            }
             let name = device
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
