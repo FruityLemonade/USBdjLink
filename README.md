@@ -12,7 +12,7 @@ It has two halves:
 | **The `usbb_link` firmware mod** for the CDJ-850 | [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods), and in both builds of the [CDJ-850 firmware patcher](https://fruitylemonade.github.io/cdj-850-mods/) |
 
 > [!WARNING]
-> USBdjLink is experimental. It has been tested mostly in the [emulator](https://github.com/FruityLemonade/cdj-850-emulator); first trials on two physical CDJ-850s loaded and played tracks, but it is not yet qualified for use on stage. Linux and Windows builds have not been run against a deck yet. Keep a normal USB stick with you. See the [roadmap](docs/roadmap.md) for what has been tested.
+> USBdjLink has been tested with real CDJ-850s. The Linux and Windows builds have not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you.
 
 ## What you need
 
