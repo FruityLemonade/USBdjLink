@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 660" width="960" height="660" role="img" aria-labelledby="t d">
+  <title id="t">How USBdjLink devices connect</title>
+  <desc id="d">USB sticks holding rekordbox exports plug into a computer running cdj850-bridge. The computer connects to the rear USB-B port of each CDJ-850 with a USB A-to-B cable. Optionally, the computer joins a Pro DJ Link network over Ethernet to read the media in LAN players.</desc>
+  <style>
+    .bg { fill: #ffffff; }
+    .dev { fill: #f6f8fa; stroke: #1f2328; stroke-width: 2; }
+    .fill2 { fill: #d1d9e0; stroke: #1f2328; stroke-width: 1.5; }
+    .screen { fill: #0d1117; stroke: #1f2328; stroke-width: 2; }
+    .dashed { fill: none; stroke: #59636e; stroke-width: 1.5; stroke-dasharray: 6 4; }
+    .usb { fill: none; stroke: #0969da; stroke-width: 3; stroke-linecap: round; }
+    .lan { fill: none; stroke: #8250df; stroke-width: 3; stroke-dasharray: 9 6; stroke-linecap: round; }
+    .disk { fill: none; stroke: #59636e; stroke-width: 2; stroke-dasharray: 3 4; stroke-linecap: round; }
+    .port { fill: #0969da; }
+    .lport { fill: #8250df; }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .h { font-size: 16px; font-weight: 600; }
+    .s { font-size: 13px; fill: #59636e; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+    .term { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; fill: #3fb950; }
+    .term2 { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; fill: #9198a1; }
+    .lu { font-size: 13px; font-weight: 600; fill: #0969da; }
+    .ll { font-size: 13px; font-weight: 600; fill: #8250df; }
+    .jog { fill: #d1d9e0; stroke: #1f2328; stroke-width: 2; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .dev { fill: #161b22; stroke: #d1d9e0; }
+      .fill2 { fill: #30363d; stroke: #d1d9e0; }
+      .screen { fill: #010409; stroke: #d1d9e0; }
+      .dashed { stroke: #9198a1; }
+      .usb { stroke: #4493f8; }
+      .lan { stroke: #ab7df8; }
+      .disk { stroke: #9198a1; }
+      .port { fill: #4493f8; }
+      .lport { fill: #ab7df8; }
+      text { fill: #e6edf3; }
+      .s { fill: #9198a1; }
+      .lu { fill: #4493f8; }
+      .ll { fill: #ab7df8; }
+      .jog { fill: #30363d; stroke: #d1d9e0; }
+    }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="960" height="660" rx="12"/>
+
+  <!-- ===== Links (drawn first, under the devices) ===== -->
+  <!-- sticks to computer -->
+  <path class="usb" d="M 222 150 C 300 150, 300 235, 378 235"/>
+  <path class="usb" d="M 222 230 C 300 230, 300 255, 378 255"/>
+  <!-- folder / image on disk -->
+  <path class="disk" d="M 230 375 C 300 375, 300 290, 378 290"/>
+  <!-- computer to decks -->
+  <path class="usb" d="M 582 235 C 650 235, 650 170, 712 170"/>
+  <path class="usb" d="M 582 270 C 650 270, 650 390, 712 390"/>
+  <!-- LAN -->
+  <path class="lan" d="M 480 352 L 480 560"/>
+  <path class="lan" d="M 380 585 C 340 585, 340 560, 290 560"/>
+
+  <!-- ===== USB sticks ===== -->
+  <g>
+    <rect class="dev" x="70" y="127" width="130" height="46" rx="9"/>
+    <rect class="fill2" x="200" y="138" width="22" height="24" rx="2"/>
+    <text class="h" x="135" y="156" text-anchor="middle">USB stick</text>
+
+    <rect class="dev" x="70" y="207" width="130" height="46" rx="9"/>
+    <rect class="fill2" x="200" y="218" width="22" height="24" rx="2"/>
+    <text class="h" x="135" y="236" text-anchor="middle">USB stick</text>
+
+    <text class="s" x="135" y="280" text-anchor="middle">rekordbox Device Library export</text>
+    <text class="m" x="135" y="298" text-anchor="middle">PIONEER/rekordbox/export.pdb</text>
+  </g>
+
+  <!-- folder / image -->
+  <g>
+    <rect class="dashed" x="40" y="345" width="190" height="60" rx="8"/>
+    <text class="h" x="135" y="370" text-anchor="middle">or a folder / FAT image</text>
+    <text class="s" x="135" y="390" text-anchor="middle">on the computer's own disk</text>
+  </g>
+
+  <text class="lu" x="300" y="128" text-anchor="middle">computer's USB ports</text>
+
+  <!-- ===== Computer ===== -->
+  <g>
+    <rect class="screen" x="378" y="190" width="204" height="140" rx="8"/>
+    <text class="term" x="394" y="222">$ cdj850-bridge</text>
+    <text class="term" x="394" y="241">    link-usb</text>
+    <text class="term2" x="394" y="272">serves each export</text>
+    <text class="term2" x="394" y="290">as a FAT volume,</text>
+    <text class="term2" x="394" y="308">shares cues and sync</text>
+    <path class="dev" d="M 360 330 L 600 330 L 612 352 L 348 352 Z"/>
+    <text class="h" x="480" y="160" text-anchor="middle">Computer</text>
+    <text class="s" x="480" y="178" text-anchor="middle">macOS · Linux · Windows · Raspberry Pi</text>
+  </g>
+
+  <!-- ===== CDJ-850 decks ===== -->
+  <g>
+    <rect class="dev" x="720" y="90" width="200" height="170" rx="10"/>
+    <rect class="screen" x="760" y="102" width="120" height="30" rx="3"/>
+    <text class="term2" x="820" y="122" text-anchor="middle">USB+PC: drives</text>
+    <circle class="jog" cx="820" cy="190" r="44"/>
+    <circle class="fill2" cx="820" cy="190" r="12"/>
+    <circle class="fill2" cx="745" cy="235" r="9"/>
+    <circle class="fill2" cx="745" cy="208" r="9"/>
+    <rect class="port" x="712" y="162" width="14" height="16" rx="2"/>
+    <text class="h" x="820" y="282" text-anchor="middle">CDJ-850 · deck 1</text>
+
+    <rect class="dev" x="720" y="310" width="200" height="170" rx="10"/>
+    <rect class="screen" x="760" y="322" width="120" height="30" rx="3"/>
+    <text class="term2" x="820" y="342" text-anchor="middle">USB+PC: drives</text>
+    <circle class="jog" cx="820" cy="410" r="44"/>
+    <circle class="fill2" cx="820" cy="410" r="12"/>
+    <circle class="fill2" cx="745" cy="455" r="9"/>
+    <circle class="fill2" cx="745" cy="428" r="9"/>
+    <rect class="port" x="712" y="382" width="14" height="16" rx="2"/>
+    <text class="h" x="820" y="502" text-anchor="middle">CDJ-850 · deck 2</text>
+    <text class="s" x="820" y="520" text-anchor="middle">usbb_link firmware, rear USB-B</text>
+  </g>
+
+  <text class="lu" x="648" y="128" text-anchor="middle">USB A→B cables</text>
+
+  <!-- ===== LAN (optional) ===== -->
+  <g>
+    <rect class="dev" x="380" y="560" width="200" height="50" rx="8"/>
+    <circle class="lport" cx="408" cy="585" r="5"/>
+    <circle class="lport" cx="426" cy="585" r="5"/>
+    <circle class="lport" cx="444" cy="585" r="5"/>
+    <circle class="lport" cx="462" cy="585" r="5"/>
+    <text class="h" x="525" y="590" text-anchor="middle">Switch</text>
+    <text class="ll" x="494" y="455">Ethernet, optional</text>
+    <text class="m" x="494" y="474">--lan</text>
+  </g>
+
+  <g>
+    <rect class="dev" x="60" y="480" width="230" height="130" rx="10"/>
+    <rect class="screen" x="85" y="494" width="110" height="26" rx="3"/>
+    <circle class="jog" cx="140" cy="565" r="34"/>
+    <circle class="fill2" cx="140" cy="565" r="9"/>
+    <rect class="fill2" x="215" y="500" width="54" height="16" rx="2"/>
+    <text class="s" x="242" y="532" text-anchor="middle">USB</text>
+    <rect class="fill2" x="215" y="545" width="54" height="16" rx="2"/>
+    <text class="s" x="242" y="577" text-anchor="middle">SD</text>
+    <circle class="lport" cx="290" cy="560" r="6"/>
+    <text class="h" x="175" y="634" text-anchor="middle">Pro DJ Link player</text>
+    <text class="s" x="175" y="652" text-anchor="middle">CDJ-2000, XDJ-1000 … media read-only</text>
+  </g>
+</svg>
