@@ -66,7 +66,7 @@ You can start with no sticks plugged in; the bridge picks them up as you insert 
 3. Turn the rotary selector to an export and push it. The normal rekordbox browser opens.
 4. Load and play tracks as usual.
 
-**BACK** at the export's top menu returns to the drive list. Press **USB** alone, or **USB+PC** again, to go back to the top USB port. Stop the bridge and eject a stick on the computer before pulling it.
+**BACK** at the export's top menu returns to the drive list. Press **USB** alone, or **USB+PC** again, to go back to the top USB port. Before pulling a stick, [eject it with **USB STOP**](#eject-a-stick) on Linux, or stop the bridge and eject the stick on the computer.
 
 ## Features
 
@@ -80,6 +80,19 @@ You can start with no sticks plugged in; the bridge picks them up as you insert 
 | Media in Pro DJ Link players on the network | With `--lan`; see [LAN players](#browse-a-lan-players-stick). |
 
 Up to eight drives appear in each deck's list at once. Files of 4 GiB or more are left out of sticks that are not FAT. Add `--auto-usb` to serve plugged-in sticks alongside named images or folders, and `--drive 'NAME=PATH'` to give a drive its own name in the list; otherwise it uses the volume label.
+
+### Eject a stick
+
+With the bridge on Linux, such as a Raspberry Pi, hold **USB STOP** for about two seconds to eject a stick from the deck. In the browser or while playing, it ejects the stick you are on and stops the track. In the drive list, it ejects the highlighted one. Pull the stick once the deck shows `SAFE TO REMOVE` under its name: the bridge has then closed its files and unmounted it.
+
+| Message | Meaning |
+| --- | --- |
+| `SAFE TO REMOVE` | The stick is unmounted. Plug it in again to use it again. |
+| `STILL IN USE` | Do not pull it. Another deck has the stick open and nothing was stopped, or another program on the computer is using it and the stick returns to the list. |
+| `EJECT FAILED` | Do not pull it. The computer could not unmount the stick; the bridge prints why. The bridge is probably not allowed to, see [Linux and Windows](#linux-and-windows). |
+| `CANNOT EJECT` | The drive is a folder, a disk image or a LAN player's stick. |
+
+This needs deck firmware with the eject and a bridge that has it. With an older version of either, or a bridge on macOS or Windows, **USB STOP** does nothing in link mode. LAN players reading a stick through `--lan-serve` do not count as using it.
 
 ### Share a library across decks
 
@@ -126,7 +139,10 @@ Use `--lan-interface en5` to pick the network interface. The bridge only listens
 
 The same build and commands work. One setup step differs from macOS:
 
-- **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. The same steps apply on a Raspberry Pi; the bridge has been tested on a Raspberry Pi 4.
+- **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. The same steps apply on a Raspberry Pi; the bridge has been tested on a Raspberry Pi 4. To [eject sticks with **USB STOP**](#eject-a-stick), the bridge must be allowed to unmount them: it runs `umount`, then `udisksctl unmount`. Both work as root. If the bridge runs as another user and root mounts the sticks, for example from a udev rule, polkit refuses this until you allow it:
+  1. Install the rule file for your polkit version (`pkaction --version`), after changing `pi` in it to the bridge's user: [50-cdj850-bridge-unmount.pkla](tools/linux/50-cdj850-bridge-unmount.pkla) for 0.105 (Debian 11), or [50-cdj850-bridge-unmount.rules](tools/linux/50-cdj850-bridge-unmount.rules) for 0.106 and later (Debian 12). Each says where it goes. It lets that user unmount any drive through udisks, not only USB sticks.
+  2. To check it, stop the bridge and run `udisksctl unmount --no-user-interaction -b /dev/sda1` as that user, with your stick's partition. It should print `Unmounted`.
+- **Linux, if you mount sticks automatically**: turn off automatic repair. `systemd-mount` checks a stick each time it mounts it, and on FAT32 that can write repairs without asking. The repair tool renames files and folders to `FSCK0000.000`, and rekordbox and the decks then no longer find those tracks. Add `--fsck=no` to the `systemd-mount` command, or end the stick's `/etc/fstab` line with `0`.
 - **Windows**: the deck's interface 5 needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, select the CDJ-850's interface 5 and install WinUSB. Do this once per deck and USB port, and leave the other interfaces alone. Allow the bridge through the firewall if you use `--lan`.
 
 On both, every mounted stick holding `PIONEER/rekordbox/export.pdb` is served (on Windows, every drive letter except the system drive), with no root or raw access. The bridge checks the stick's identity before each write.
@@ -137,7 +153,7 @@ A Windows build with LAN support needs [patches/0002](patches/0002-Build-on-Wind
 
 - **The drive list says `NO DEVICE`.** The bridge is not running or cannot reach the deck. On Linux check the udev rule, on Windows the WinUSB driver.
 - **A stick does not appear.** It needs a rekordbox Device Library (`PIONEER/rekordbox/export.pdb`) at its root. On macOS, FAT sticks need `sudo`. With old drive-selector firmware, leave and re-enter USB+PC to reload the list.
-- **I want to eject the stick I'm playing from.** Press **BACK** at the export's top menu first, then eject it on the computer. If a playing stick disappears, the deck returns to the drive list and reopens the browser when the next one mounts.
+- **I want to eject the stick I'm playing from.** On Linux, hold [**USB STOP**](#eject-a-stick). Elsewhere, press **BACK** at the export's top menu first, then eject it on the computer. The bridge can keep files on a stick open after **BACK**, so if the computer says it is in use, stop the bridge first. If a playing stick disappears, the deck returns to the drive list and reopens the browser when the next one mounts.
 - **Cue edits did not stick.** The source is read-only (a folder, a LAN player, or a read-only image). The bridge prints a warning when that is the case.
 
 ## How it works

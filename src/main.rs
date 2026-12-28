@@ -99,7 +99,8 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
                 relay_ports.push(port(args.first(), 27020)?);
                 args = &args[1..];
             }
-            "--auto-usb" if !emulator => auto_usb = true,
+            // Emulated decks with this computer's real sticks: debug builds only.
+            "--auto-usb" if !emulator || cfg!(debug_assertions) => auto_usb = true,
             #[cfg(feature = "lan")]
             "--lan" => lan.interface = Some(String::new()),
             #[cfg(feature = "lan")]
@@ -135,7 +136,7 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
         if relay_ports.is_empty() {
             relay_ports.push(27020);
         }
-        link::serve(&exports, &relay_ports, lan)
+        link::serve(&exports, &relay_ports, auto_usb, lan)
     } else {
         link::serve_usb(&exports, auto_usb, lan)
     }
