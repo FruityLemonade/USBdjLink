@@ -36,6 +36,14 @@ const CMD_READ: u16 = 0;
 const CMD_WRITE: u16 = 1;
 const CMD_LIST: u16 = 2;
 const CMD_METADATA: u16 = 3;
+const CMD_EJECT: u16 = 4;
+/// A CMD_EJECT request's offset: ask first, while the deck still has the
+/// drive mounted, then eject. The deck repeats EJECT_NOW until it is done.
+const EJECT_ASK: u64 = 0;
+const EJECT_NOW: u64 = SECTOR;
+/// How long after a deck's last request a drive counts as in use by it. A
+/// mounted deck asks for shared metadata about once a second.
+const IN_USE: Duration = Duration::from_secs(4);
 const HELLO: [u8; 8] = [0xc0, 0x5b, 0, 0, 0, 0, 64, 0];
 const HELLO_MAGIC: &[u8; 4] = b"UDJL";
 const PHASE_CAPABILITY: u8 = 1;
@@ -51,6 +59,7 @@ const LIST_BYTES: usize = 4 + MAX_DRIVES * DRIVE_BYTES;
 const COMPUTER_DRIVE: u8 = 1;
 const LIVE_LIST: u16 = 1;
 const SHARED_METADATA: u8 = 2;
+const CAN_EJECT: u8 = 4;
 const MAX_TRANSFER: u32 = u16::MAX as u32 * SECTOR as u32;
 const EIO: u32 = 5;
 /// Longest pause inside a write's data before the request is asked for again.
@@ -68,6 +77,8 @@ pub(crate) struct Export {
     /// The folder behind the volume, when there is one: a served folder or a
     /// stick's mount point. Only these can be offered to LAN players.
     root: Option<PathBuf>,
+    /// The whole disk behind a stick that USB STOP can eject.
+    disk: Option<String>,
 }
 
 enum Backing {
@@ -145,6 +156,7 @@ impl Export {
             sectors: (len - base) / SECTOR,
             metadata: Mutex::default(),
             root: None,
+            disk: None,
         };
         if writable {
             export.reserve_history();
@@ -173,6 +185,7 @@ impl Export {
             base: 0,
             sectors: size / SECTOR,
             metadata: Mutex::default(),
+            disk: None,
         };
         export.reserve_history();
         Ok(export)
@@ -207,6 +220,7 @@ impl Export {
             base: 0,
             sectors: fat.sectors(),
             root: Some(path.clone()),
+            disk: volume.disk().map(str::to_owned),
             backing: Backing::Mounted { volume, path, fat },
             metadata: Mutex::default(),
         })
@@ -248,6 +262,7 @@ impl Export {
             backing: Backing::Virtual(fat),
             metadata: Mutex::default(),
             root: None,
+            disk: None,
         }
     }
 
@@ -655,17 +670,53 @@ pub(crate) enum VolumeChange {
     Unmounted(String),
 }
 
+/// How an eject went, as the deck is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Ejected {
+    Busy = 1,
+    /// Every mount of the stick is gone, or (to EJECT_ASK) it may be ejected.
+    Done = 2,
+    InUse = 3,
+    Failed = 4,
+    Unsupported = 5,
+}
+
+/// Asks the volume watcher to unmount a whole disk and to say how it went.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) struct Eject {
+    pub(crate) disk: String,
+    pub(crate) done: std::sync::mpsc::Sender<Ejected>,
+}
+
+struct Ejection {
+    result: Ejected,
+    done: Receiver<Ejected>,
+}
+
 struct Drives {
     exports: BTreeMap<u16, Arc<Export>>,
     volumes: HashMap<String, u16>,
     next_id: Option<u16>,
     changes: Option<Receiver<VolumeChange>>,
     live: bool,
+    /// Where ejects go; none where the bridge cannot unmount a stick.
+    ejector: Option<std::sync::mpsc::Sender<Eject>>,
+    ejections: HashMap<u16, Ejection>,
+    /// The drive each deck last used, and when.
+    uses: HashMap<String, (u16, Instant)>,
 }
 
 impl Drives {
-    fn new(exports: Vec<Export>, changes: Option<Receiver<VolumeChange>>) -> Self {
+    fn new(
+        exports: Vec<Export>,
+        changes: Option<Receiver<VolumeChange>>,
+        ejector: Option<std::sync::mpsc::Sender<Eject>>,
+    ) -> Self {
         Self {
+            ejector,
+            ejections: HashMap::new(),
+            uses: HashMap::new(),
             next_id: Some(exports.len() as u16 + 1),
             exports: (1..).zip(exports.into_iter().map(Arc::new)).collect(),
             volumes: HashMap::new(),
@@ -680,6 +731,62 @@ impl Drives {
                 println!("Drive removed: {} ({device})", export.name);
             }
         }
+    }
+
+    fn eject(&mut self, id: u16, player: &str, now: bool) -> Ejected {
+        if let Some(ejection) = self.ejections.get_mut(&id) {
+            if ejection.result == Ejected::Busy {
+                use std::sync::mpsc::TryRecvError;
+                match ejection.done.try_recv() {
+                    Ok(result) => ejection.result = result,
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => ejection.result = Ejected::Failed,
+                }
+            }
+            return ejection.result;
+        }
+        let Some(export) = self.exports.get(&id) else {
+            return Ejected::Failed;
+        };
+        let (Some(ejector), Some(disk)) = (&self.ejector, &export.disk) else {
+            return Ejected::Unsupported;
+        };
+        // A stick can hold more than one export, one to a partition.
+        let on_disk: Vec<u16> = self
+            .exports
+            .iter()
+            .filter(|(_, export)| export.disk.as_ref() == Some(disk))
+            .map(|(&id, _)| id)
+            .collect();
+        if let Some((other, _)) = self.uses.iter().find(|(other, (drive, at))| {
+            other.as_str() != player && on_disk.contains(drive) && at.elapsed() < IN_USE
+        }) {
+            println!("{player}: {} is not ejected, {other} is using it", export.name);
+            return Ejected::InUse;
+        }
+        if !now {
+            return Ejected::Done;
+        }
+        println!("{player}: ejecting {}", export.name);
+        let (disk, ejector) = (disk.clone(), ejector.clone());
+        // Saves come first: once asked, the watcher can unmount at any moment.
+        // Dropping an export closes its files, so the stick can be unmounted.
+        for id in on_disk {
+            if let Some(export) = self.exports.remove(&id) {
+                export.flush_pending(&mut export.metadata.lock().unwrap(), player);
+            }
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        // If the watcher is gone, `result` disconnects, which reads as failed.
+        let _ = ejector.send(Eject { disk, done });
+        self.ejections.insert(
+            id,
+            Ejection {
+                result: Ejected::Busy,
+                done: result,
+            },
+        );
+        Ejected::Busy
     }
 
     fn refresh(&mut self) {
@@ -714,7 +821,9 @@ impl Drives {
 
 fn catalogue(drives: &Drives, extended: bool) -> [u8; LIST_BYTES] {
     let mut list = [0; LIST_BYTES];
-    list[1] = SHARED_METADATA | if drives.live { LIVE_LIST as u8 } else { 0 };
+    list[1] = SHARED_METADATA
+        | if drives.live { LIVE_LIST as u8 } else { 0 }
+        | if drives.ejector.is_some() { CAN_EJECT } else { 0 };
     let visible = drives
         .exports
         .iter()
@@ -1005,6 +1114,18 @@ fn serve_request(
             drop(drives);
             return reply(relay, ep, request.handle, 0, &list);
         }
+        if request.kind == CMD_EJECT
+            && version == 2
+            && matches!(request.offset, EJECT_ASK | EJECT_NOW)
+            && request.length == 4
+        {
+            let result = drives.eject(drive, name, request.offset == EJECT_NOW);
+            drop(drives);
+            return reply(relay, ep, request.handle, 0, &(result as u32).to_be_bytes());
+        }
+        if matches!(request.kind, CMD_READ | CMD_WRITE | CMD_METADATA) {
+            drives.uses.insert(name.to_owned(), (drive, Instant::now()));
+        }
         // Release the catalogue before reading the backing or talking to USB.
         drives.exports.get(&drive).cloned()
     };
@@ -1154,10 +1275,11 @@ fn volume_changes(
     auto_usb: bool,
     lan: Lan,
     peers: &Arc<Peers>,
-) -> io::Result<Option<Receiver<VolumeChange>>> {
+) -> io::Result<(Option<Receiver<VolumeChange>>, Option<std::sync::mpsc::Sender<Eject>>)> {
     if !auto_usb && !lan.enabled() {
-        return Ok(None);
+        return Ok((None, None));
     }
+    let mut ejector = None;
     let (sender, changes) = std::sync::mpsc::channel();
     let offers = if lan.enabled() {
         crate::lan::watch(lan, sender.clone(), Arc::clone(peers))?
@@ -1172,7 +1294,8 @@ fn volume_changes(
         }
     }
     if auto_usb {
-        let usb = crate::volumes::watch()?;
+        let (usb, eject) = crate::volumes::watch()?;
+        ejector = eject;
             std::thread::Builder::new()
                 .name("usb volumes".into())
                 .spawn(move || {
@@ -1192,22 +1315,27 @@ fn volume_changes(
                     }
                 })?;
     }
-    Ok(Some(changes))
+    Ok((Some(changes), ejector))
 }
 
 type Lan = crate::lan::Options;
 
 /// Serve exports to a deck in the emulator, through the relay on this UDP port.
-pub fn serve(paths: &[(&Path, Option<&str>)], ports: &[u16], lan: Lan) -> io::Result<()> {
-    let exports = open_exports(paths, lan.enabled())?;
+pub fn serve(
+    paths: &[(&Path, Option<&str>)],
+    ports: &[u16],
+    auto_usb: bool,
+    lan: Lan,
+) -> io::Result<()> {
+    let exports = open_exports(paths, auto_usb || lan.enabled())?;
     let peers = Arc::new(Peers::default());
-    let changes = volume_changes(&exports, false, lan, &peers)?;
+    let (changes, ejector) = volume_changes(&exports, auto_usb, lan, &peers)?;
     let sockets = ports
         .iter()
         .copied()
         .map(listen)
         .collect::<io::Result<Vec<_>>>()?;
-    let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
+    let drives = Arc::new(Mutex::new(Drives::new(exports, changes, ejector)));
     let (done, results) = std::sync::mpsc::channel();
     for socket in sockets {
         let drives = Arc::clone(&drives);
@@ -1235,7 +1363,7 @@ pub fn fixture(port: u16) -> io::Result<()> {
     use std::io::BufRead;
 
     let (sender, events) = std::sync::mpsc::channel();
-    let mut drives = Drives::new(Vec::new(), Some(events));
+    let mut drives = Drives::new(Vec::new(), Some(events), None);
     drives.next_id = Some(255);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -1295,8 +1423,8 @@ pub fn dump_volume(folder: &Path, out: &Path) -> io::Result<()> {
 pub fn serve_usb(paths: &[(&Path, Option<&str>)], auto_usb: bool, lan: Lan) -> io::Result<()> {
     let exports = open_exports(paths, auto_usb || lan.enabled())?;
     let peers = Arc::new(Peers::default());
-    let changes = volume_changes(&exports, auto_usb, lan, &peers)?;
-    let drives = Arc::new(Mutex::new(Drives::new(exports, changes)));
+    let (changes, ejector) = volume_changes(&exports, auto_usb, lan, &peers)?;
+    let drives = Arc::new(Mutex::new(Drives::new(exports, changes, ejector)));
     let library = Arc::clone(&drives);
     UsbLink::serve_all(
         || drives.lock().unwrap().refresh(),
@@ -1579,7 +1707,7 @@ mod tests {
         let mut original = [0; SECTOR as usize];
         export.read(0, &mut original, None).unwrap();
         let other = Export::open(path, Some("Separate library")).unwrap();
-        let drives = &Mutex::new(Drives::new(vec![export, other], None));
+        let drives = &Mutex::new(Drives::new(vec![export, other], None, None));
         let peers = &Peers::default();
         let sector = SECTOR as usize;
 
@@ -1662,11 +1790,12 @@ mod tests {
                 sectors: 1,
                 metadata: Mutex::default(),
                 root: None,
+                disk: None,
             }
         }
 
         let (sender, events) = std::sync::mpsc::channel();
-        let mut drives = Drives::new(vec![export("Image")], Some(events));
+        let mut drives = Drives::new(vec![export("Image")], Some(events), None);
         drives.next_id = Some(255);
         sender
             .send(VolumeChange::Mounted("disk4s1".into(), export("First")))
@@ -1697,6 +1826,50 @@ mod tests {
         drop(sender);
         drives.refresh();
         assert_eq!(drives.exports.keys().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn eject_refuses_a_drive_in_use_and_takes_the_whole_disk_out() {
+        fn stick(name: &str, disk: Option<&str>) -> Export {
+            let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+            let mut export = Export::open(path, Some(name)).unwrap();
+            export.disk = disk.map(str::to_owned);
+            export
+        }
+
+        let exports = || vec![stick("One", Some("sda")), stick("Two", Some("sda")), stick("Image", None)];
+        let mut without = Drives::new(exports(), None, None);
+        assert_eq!(catalogue(&without, true)[1] & CAN_EJECT, 0);
+        assert_eq!(without.eject(1, "A", false), Ejected::Unsupported);
+
+        let (ejector, requests) = std::sync::mpsc::channel();
+        let mut drives = Drives::new(exports(), None, Some(ejector));
+        assert_ne!(catalogue(&drives, true)[1] & CAN_EJECT, 0);
+        assert_eq!(drives.eject(3, "A", true), Ejected::Unsupported);
+        assert_eq!(drives.eject(9, "A", true), Ejected::Failed);
+
+        // Deck B plays from the same stick's other partition.
+        drives.uses.insert("A".into(), (1, Instant::now()));
+        drives.uses.insert("B".into(), (2, Instant::now()));
+        assert_eq!(drives.eject(1, "A", false), Ejected::InUse);
+        assert_eq!(drives.eject(1, "A", true), Ejected::InUse);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(drives.exports.len(), 3);
+
+        // B moved to another drive. Asking changes nothing yet.
+        drives.uses.insert("B".into(), (3, Instant::now()));
+        assert_eq!(drives.eject(1, "A", false), Ejected::Done);
+        assert_eq!(drives.exports.len(), 3);
+        assert_eq!(drives.eject(1, "A", true), Ejected::Busy);
+        assert_eq!(drives.exports.keys().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(drives.eject(1, "A", true), Ejected::Busy);
+        let request = requests.try_recv().unwrap();
+        assert_eq!(request.disk, "sda");
+        assert!(requests.try_recv().is_err(), "one request for repeated asks");
+        request.done.send(Ejected::Done).unwrap();
+        drop(request);
+        assert_eq!(drives.eject(1, "A", true), Ejected::Done);
+        assert_eq!(drives.eject(1, "A", true), Ejected::Done);
     }
 
     #[test]

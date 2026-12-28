@@ -14,16 +14,22 @@
 //! A stick can be mounted more than once, by a desktop session and an automount
 //! rule for instance, and not every mount point need be readable by this user.
 //! It is served from the first one whose library can be reached.
+//!
+//! Linux: USB STOP on a deck ejects a stick. The watcher first takes it out of
+//! service, which closes its files, then unmounts every mount of the disk.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
-use crate::link::{Export, VolumeChange};
+use crate::link::{Eject, Ejected, Export, VolumeChange};
 
 const POLL: Duration = Duration::from_secs(1);
+/// How often, and for how long, an eject retries a mount that is still busy.
+const EJECT_RETRY: Duration = Duration::from_millis(200);
+const EJECT_LIMIT: Duration = Duration::from_secs(10);
 const PDB_PATHS: [&str; 2] = [
     "PIONEER/rekordbox/export.pdb",
     ".PIONEER/rekordbox/export.pdb",
@@ -41,6 +47,8 @@ struct Identity {
 struct Found {
     /// Short device name for logs and offers: `sdb1`, `E:`.
     device: String,
+    /// The whole disk it is on: `sdb`. Empty where sticks cannot be ejected.
+    disk: String,
     path: PathBuf,
     label: String,
     file_system: String,
@@ -50,9 +58,15 @@ struct Found {
 pub(crate) struct Volume {
     pub(crate) path: PathBuf,
     identity: Identity,
+    disk: String,
 }
 
 impl Volume {
+    /// The disk to eject this stick by, where the bridge can.
+    pub(crate) fn disk(&self) -> Option<&str> {
+        (!self.disk.is_empty()).then_some(self.disk.as_str())
+    }
+
     /// Fails once the stick is gone or something else is mounted in its place.
     pub(crate) fn check(&self) -> io::Result<()> {
         match identity_at(&self.path) {
@@ -71,6 +85,7 @@ impl Volume {
         Ok(Self {
             path: path.to_owned(),
             identity,
+            disk: String::new(),
         })
     }
 }
@@ -120,9 +135,44 @@ fn select(
     (chosen, skipped)
 }
 
-/// Watch for rekordbox sticks being mounted and removed.
-pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
+struct Ejecting {
+    request: Eject,
+    deadline: Instant,
+}
+
+/// One go at unmounting every mount of a disk. `None`: busy, worth another go.
+fn unmount_disk(
+    disk: &str,
+    scan: impl Fn() -> Vec<Found>,
+    unmount: impl Fn(&Found) -> Result<(), Unmount>,
+    held: impl Fn(&str) -> bool,
+) -> Option<Ejected> {
+    let mounted = || scan().into_iter().filter(|stick| stick.disk == disk);
+    for stick in mounted() {
+        match unmount(&stick) {
+            Ok(()) => {}
+            Err(Unmount::Busy) => return None,
+            Err(Unmount::Failed(reason)) => {
+                eprintln!("Cannot unmount {}: {reason}", stick.path.display());
+                return Some(Ejected::Failed);
+            }
+        }
+    }
+    // Safe to remove only once nothing is mounted, here or where this mount
+    // table does not show it (a service can have a mount namespace of its own).
+    (mounted().next().is_none() && !held(disk)).then_some(Ejected::Done)
+}
+
+enum Unmount {
+    Busy,
+    Failed(String),
+}
+
+/// Watch for rekordbox sticks being mounted and removed. Also returns where to
+/// ask for a stick to be ejected, on systems where that works.
+pub(crate) fn watch() -> io::Result<(Receiver<VolumeChange>, Option<Sender<Eject>>)> {
     let (changes, receiver) = mpsc::channel();
+    let (ejector, requests) = mpsc::channel::<Eject>();
     std::thread::Builder::new()
         .name("usb volume scan".into())
         .spawn(move || {
@@ -132,8 +182,13 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
             let mut failed: HashMap<PathBuf, Identity> = HashMap::new();
             // Mounts reported as skipped, and why, so each is logged once.
             let mut reported: HashMap<PathBuf, (Identity, String)> = HashMap::new();
+            let mut ejecting: Vec<Ejecting> = Vec::new();
             loop {
                 let mut mounted = platform::scan();
+                // Out of service first, so nothing the bridge does keeps it busy.
+                mounted.retain(|stick| {
+                    !ejecting.iter().any(|eject| eject.request.disk == stick.disk)
+                });
                 failed.retain(|path, identity| {
                     mounted
                         .iter()
@@ -179,6 +234,7 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
                     let volume = Volume {
                         path: stick.path.clone(),
                         identity: stick.identity.clone(),
+                        disk: stick.disk.clone(),
                     };
                     match Export::mounted(volume, stick.label.clone(), &stick.file_system) {
                         Ok(export) => {
@@ -199,10 +255,39 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
                         }
                     }
                 }
-                std::thread::sleep(POLL);
+                ejecting.retain(|eject| {
+                    let disk = &eject.request.disk;
+                    let result = match unmount_disk(
+                        disk,
+                        platform::scan,
+                        platform::unmount,
+                        platform::held,
+                    ) {
+                        None if Instant::now() >= eject.deadline => {
+                            eprintln!("Cannot eject {disk}: another program is using it");
+                            Ejected::InUse
+                        }
+                        None => return true,
+                        Some(result) => result,
+                    };
+                    if result == Ejected::Done {
+                        println!("Safe to remove: {disk}");
+                    }
+                    let _ = eject.request.done.send(result);
+                    false
+                });
+                let wait = if ejecting.is_empty() { POLL } else { EJECT_RETRY };
+                match requests.recv_timeout(wait) {
+                    Ok(request) => ejecting.push(Ejecting {
+                        request,
+                        deadline: Instant::now() + EJECT_LIMIT,
+                    }),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+                }
             }
         })?;
-    Ok(receiver)
+    Ok((receiver, platform::CAN_EJECT.then_some(ejector)))
 }
 
 fn identity_at(path: &Path) -> Option<Identity> {
@@ -222,6 +307,7 @@ mod tests {
             path: path.into(),
             label: "FABI".into(),
             file_system: "vfat".into(),
+            disk: device.trim_end_matches(|c: char| c.is_ascii_digit()).into(),
             identity: Identity {
                 source: format!("/dev/{device}"),
             },
@@ -266,6 +352,49 @@ mod tests {
         assert_eq!(skipped[0].1, "denied");
     }
 
+    /// Runs one go at ejecting `sda` over a mount table that `unmount` edits.
+    fn eject(
+        table: &[(&str, &str)],
+        held: bool,
+        unmount: impl Fn(&mut Vec<Found>, &Found) -> Result<(), Unmount>,
+    ) -> (Option<Ejected>, Vec<String>) {
+        let table = std::cell::RefCell::new(
+            table.iter().map(|(device, path)| mount(device, path)).collect::<Vec<_>>(),
+        );
+        let result = unmount_disk(
+            "sda",
+            || table.borrow().clone(),
+            |stick| unmount(&mut table.borrow_mut(), stick),
+            |_| held,
+        );
+        let left = paths(&table.borrow()).into_iter().map(str::to_owned).collect();
+        (result, left)
+    }
+
+    #[test]
+    fn eject_unmounts_every_mount_of_the_disk_and_no_other() {
+        let table = [("sda1", DESKTOP), ("sda1", RULE), ("sda2", "/mnt/two"), ("sdb1", "/mnt/b")];
+        let (result, left) = eject(&table, false, |table, stick| {
+            table.retain(|other| other.path != stick.path);
+            Ok(())
+        });
+        assert_eq!(result, Some(Ejected::Done));
+        assert_eq!(left, ["/mnt/b"]);
+    }
+
+    #[test]
+    fn eject_is_only_done_when_nothing_is_left_mounted() {
+        let table = [("sda1", RULE)];
+        // Reported as unmounted, but an automounter put it straight back.
+        assert_eq!(eject(&table, false, |_, _| Ok(())).0, None);
+        assert_eq!(eject(&table, false, |_, _| Err(Unmount::Busy)).0, None);
+        let denied = eject(&table, false, |_, _| Err(Unmount::Failed("denied".into())));
+        assert_eq!(denied, (Some(Ejected::Failed), vec![RULE.to_owned()]));
+        assert_eq!(eject(&[], false, |_, _| unreachable!()).0, Some(Ejected::Done));
+        // Still mounted in another mount namespace.
+        assert_eq!(eject(&[], true, |_, _| unreachable!()).0, None);
+    }
+
     #[test]
     fn library_is_found_or_says_why_not() {
         let dir = std::env::temp_dir().join(format!("usbdjlink-library-{}", std::process::id()));
@@ -279,8 +408,63 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Found, Identity};
+    use super::{Found, Identity, Unmount};
     use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    pub(super) const CAN_EJECT: bool = true;
+
+    /// Unmount normally, never forced or lazily: success has to mean that
+    /// everything is on the stick. `umount` works for root, for `user` mounts
+    /// in fstab and for a desktop session's own mounts; udisks covers what
+    /// polkit allows.
+    pub(super) fn unmount(stick: &Found) -> Result<(), Unmount> {
+        let error = match run(Command::new("umount").arg("--").arg(&stick.path)) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.contains("busy") => return Err(Unmount::Busy),
+            Err(error) => error,
+        };
+        let mut udisks = Command::new("udisksctl");
+        udisks
+            .args(["unmount", "--no-user-interaction", "--block-device"])
+            .arg(&stick.identity.source);
+        match run(&mut udisks) {
+            Ok(()) => Ok(()),
+            Err(reason) if reason.contains("busy") => Err(Unmount::Busy),
+            Err(reason) => Err(Unmount::Failed(format!("{error}; {reason}"))),
+        }
+    }
+
+    /// Whether the kernel still holds the disk or a partition of it for a
+    /// mount, in any mount namespace: an exclusive open is then refused. A user
+    /// who may not open the disk gets no answer, and the mount table decides.
+    pub(super) fn held(disk: &str) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_EXCL: i32 = 0o200;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_EXCL)
+            .open(Path::new("/dev").join(disk))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ResourceBusy)
+    }
+
+    fn run(command: &mut Command) -> Result<(), String> {
+        let name = command.get_program().to_string_lossy().into_owned();
+        match command.env("LC_ALL", "C").output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+            Err(error) => Err(format!("{name}: {error}")),
+        }
+    }
+
+    /// The disk a partition is on, from its place in sysfs (`.../sdb/sdb1`).
+    fn disk(name: &str) -> Option<String> {
+        let sys = Path::new("/sys/class/block").join(name).canonicalize().ok()?;
+        if !sys.join("partition").exists() {
+            return Some(name.to_owned());
+        }
+        Some(sys.parent()?.file_name()?.to_str()?.to_owned())
+    }
 
     pub(super) fn quiet_errors() {}
 
@@ -337,6 +521,11 @@ mod platform {
     fn usb_device(source: &str) -> Option<PathBuf> {
         let device = Path::new(source).canonicalize().ok()?;
         let name = device.file_name()?;
+        // Loop devices stand in for sticks in tools/check_usbb_eject.py.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("USBDJLINK_TEST_DISK").is_some_and(|disk| device == Path::new(&disk)) {
+            return Some(device);
+        }
         let sys = Path::new("/sys/class/block")
             .join(name)
             .canonicalize()
@@ -395,6 +584,7 @@ mod platform {
                     .unwrap_or_else(|| name.clone())
             });
             found.push(Found {
+                disk: disk(&name).unwrap_or_default(),
                 device: name,
                 path: mount.point,
                 label,
@@ -442,8 +632,18 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::{Found, Identity};
+    use super::{Found, Identity, Unmount};
     use std::path::{Path, PathBuf};
+
+    pub(super) const CAN_EJECT: bool = false;
+
+    pub(super) fn unmount(_: &Found) -> Result<(), Unmount> {
+        Err(Unmount::Failed("not supported on Windows".into()))
+    }
+
+    pub(super) fn held(_: &str) -> bool {
+        true
+    }
 
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
@@ -544,6 +744,7 @@ mod platform {
                     info.label
                 },
                 device,
+                disk: String::new(),
                 path: PathBuf::from(root),
                 file_system: info.file_system,
                 identity: Identity {

@@ -158,6 +158,7 @@ All checks take the flash and map built above and run with the emulator's Python
 | `check_usbb_link.py` | Two exports in the selector, boot, USB-A browsing, stock PC mode, both exit gestures and a bridge restart during a mount. |
 | `check_usbb_shared_media.py` | Copies the stick it is given, saves and deletes cues on two decks, verifies that only the track's `ANLZ0000.DAT` changed, and restarts the bridge to confirm the cues persist. The source image stays untouched. |
 | `check_usb_hotplug.py` | Inserts sticks into an empty selector, ejects a source above the highlighted one, pulls the playing source and reinserts a stick under a reused BSD device name. It drives the bridge's `fixture` command, where stdin lines stand in for Disk Arbitration events. |
+| `check_usbb_eject.py` | Linux, as root. Two decks share an export on a real loop mount: USB STOP is refused while the other deck or another program uses it, then unmounts it while playing and from the drive list. A loop saved during the press must be on the stick, and a mount in another namespace must not be called safe. Needs a debug bridge. |
 | `check_usbb_phase.py` | The two-deck phase meter: dot-matrix and red-strip packets, INFO navigation, and peer pause, resume and disconnect. |
 | `check_usbb_tempo.py` | Tempo Sync on two decks. |
 | `check_usbb_beat.py` | Beat Sync snaps in both directions, sustained lock within one eighth of a beat while downbeats stay offset, and a jog nudge leaving the follower in Tempo Sync. |

@@ -24,7 +24,7 @@ use core_foundation_sys::string::{
 };
 use core_foundation_sys::url::{CFURLGetFileSystemRepresentation, CFURLGetTypeID};
 
-use crate::link::{Export, VolumeChange};
+use crate::link::{Eject, Export, VolumeChange};
 
 type Session = *const c_void;
 type Disk = *const c_void;
@@ -110,6 +110,11 @@ fn mount_source(path: &Path) -> Option<String> {
 }
 
 impl Volume {
+    /// Ejecting from a deck is Linux only so far.
+    pub(crate) fn disk(&self) -> Option<&str> {
+        None
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
         let expected = format!("/dev/{}", self.bsd.to_string_lossy());
         if media_id(&self.bsd) != Some(self.id)
@@ -331,7 +336,7 @@ unsafe extern "C" fn disappeared(disk: Disk, context: *mut c_void) {
     }
 }
 
-pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
+pub(crate) fn watch() -> io::Result<(Receiver<VolumeChange>, Option<Sender<Eject>>)> {
     let (changes, events) = mpsc::channel();
     let (started, ready) = mpsc::sync_channel(0);
     std::thread::Builder::new()
@@ -368,7 +373,7 @@ pub(crate) fn watch() -> io::Result<Receiver<VolumeChange>> {
         .recv()
         .map_err(|_| io::Error::other("could not start macOS Disk Arbitration"))?;
     println!("Watching for mounted USB rekordbox exports");
-    Ok(events)
+    Ok((events, None))
 }
 
 #[cfg(test)]
