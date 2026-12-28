@@ -1,0 +1,8 @@
+// Lets the user "pi" unmount sticks that root mounted, so USB STOP on a deck can
+// eject them while cdj850-bridge runs as that user. Change "pi" to your user.
+// For polkit 0.106 or later (Debian 12, Ubuntu 24.04). Older: 50-cdj850-bridge-unmount.pkla
+// Install: sudo cp tools/linux/50-cdj850-bridge-unmount.rules /etc/polkit-1/rules.d/
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.udisks2.filesystem-unmount-others" && subject.user == "pi")
+        return polkit.Result.YES;
+});
