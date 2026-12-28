@@ -144,6 +144,15 @@ impl<'a, F: PdbFile + ?Sized> Db<'a, F> {
         Ok(rows)
     }
 
+    /// An id that no History playlist has, nor any entry: a playlist whose name
+    /// row was lost still owns its entries.
+    fn free_playlist_id(&mut self, playlists: &[Vec<u8>]) -> io::Result<u32> {
+        let named = playlists.iter().filter(|row| row.len() >= 4).map(|row| le32(row, 0));
+        let entries = self.rows(HISTORY_ENTRIES)?;
+        let used = entries.iter().filter(|row| row.len() >= 8).map(|row| le32(row, 4));
+        Ok(named.chain(used).max().unwrap_or(0) + 1)
+    }
+
     fn bump_sequence(&mut self, index: u32) -> io::Result<()> {
         if self.touched.contains(&index) {
             return Ok(());
@@ -241,15 +250,21 @@ fn append(page: &mut [u8; PAGE], row: &[u8]) {
     put16(page, base - 6 - 2 * bit, start as u16);
     let flags = le16(page, base - 4) | (1 << bit);
     put16(page, base - 4, flags);
-    put16(page, base - 2, flags);
+    // Each play is its own transaction: its row is the only one marked as
+    // changed, +0x20 counts the marked rows and +0x22 is the last one's index.
+    // rekordbox clears marks until that count reaches zero, so a page with more
+    // marks than its count sends it past the start of the page.
+    for group in 0..=offsets / 16 {
+        put16(page, PAGE - group * GROUP - 2, 0);
+    }
+    put16(page, base - 2, 1 << bit);
+    put16(page, 0x20, 1);
+    put16(page, 0x22, offsets as u16);
     let offsets = offsets + 1;
     put24(page, 0x18, (offsets as u32 & 0x1fff) | (rows << 13));
     let used = start + len;
     put16(page, 0x1e, used as u16);
     put16(page, 0x1c, (PAGE - HEADER - used - index_size(offsets)) as u16);
-    let first_rows = le16(page, 0x20).max(1);
-    put16(page, 0x20, first_rows);
-    put16(page, 0x22, (rows as u16).saturating_sub(first_rows));
 }
 
 fn text(data: &[u8]) -> Option<String> {
@@ -317,10 +332,10 @@ pub(crate) fn append_history<F: PdbFile + ?Sized>(
     for &track in tracks {
         if next.playlist.is_none() || next.entries >= MAX_ENTRIES {
             let rows = db.rows(HISTORY_PLAYLISTS)?;
-            let id = rows.iter().map(|row| le32(row, 0)).max().unwrap_or(0) + 1;
+            let id = db.free_playlist_id(&rows)?;
             let number = rows
                 .iter()
-                .filter_map(|row| text(&row[4..]).as_deref().and_then(history_number))
+                .filter_map(|row| text(row.get(4..)?).as_deref().and_then(history_number))
                 .max()
                 .unwrap_or(0)
                 + 1;
@@ -522,6 +537,66 @@ pub(crate) mod tests {
             vec![(1, "HISTORY 001".into()), (2, "HISTORY 002".into())]
         );
         assert_eq!(entries(&file.0)[3], [9, 2, 1]);
+    }
+
+    /// Rows marked as changed in the last transaction, and the page's count and
+    /// index of them.
+    fn transaction(page: &[u8]) -> (Vec<usize>, u16, u16) {
+        let rows = (le24(page, 0x18) & 0x1fff) as usize;
+        let marked = (0..rows)
+            .filter(|row| le16(page, PAGE - (row / 16) * GROUP - 2) & (1 << (row % 16)) != 0)
+            .collect();
+        (marked, le16(page, 0x20), le16(page, 0x22))
+    }
+
+    #[test]
+    fn only_the_last_play_is_marked_as_changed() {
+        let mut file = MemPdb(fresh_export());
+        let mut session = Session::default();
+        // Across the boundaries of the 16-row groups, one play at a time.
+        for play in 0..40 {
+            append_history(&mut file, &mut session, &[play + 1]).unwrap();
+            let last = play as usize;
+            assert_eq!(transaction(page(&file.0, 4)), (vec![last], 1, last as u16));
+        }
+        // Several plays saved at once, and the second playlist's name.
+        append_history(&mut file, &mut Session::default(), &[1, 2, 3]).unwrap();
+        assert_eq!(transaction(page(&file.0, 4)), (vec![42], 1, 42));
+        assert_eq!(transaction(page(&file.0, 3)), (vec![1], 1, 1));
+    }
+
+    #[test]
+    fn a_page_with_wrong_or_cleared_marks_is_put_right_by_the_next_play() {
+        let mut file = MemPdb(fresh_export());
+        let mut session = Session::default();
+        let tracks: Vec<u32> = (1..=20).collect();
+        append_history(&mut file, &mut session, &tracks).unwrap();
+        // As earlier bridge versions left it: every row marked, one counted.
+        let at = 4 * PAGE;
+        put16(&mut file.0, at + PAGE - 2, 0xffff);
+        put16(&mut file.0, at + PAGE - GROUP - 2, 0x000f);
+        append_history(&mut file, &mut session, &[21]).unwrap();
+        assert_eq!(transaction(page(&file.0, 4)), (vec![20], 1, 20));
+        // As rekordbox leaves a page whose marks it has cleared.
+        put16(&mut file.0, at + PAGE - GROUP - 2, 0);
+        put16(&mut file.0, at + 0x20, 0x1fff);
+        put16(&mut file.0, at + 0x22, 0x1fff);
+        append_history(&mut file, &mut session, &[22]).unwrap();
+        assert_eq!(transaction(page(&file.0, 4)), (vec![21], 1, 21));
+    }
+
+    #[test]
+    fn a_playlist_that_lost_its_name_keeps_its_id() {
+        let mut file = MemPdb(fresh_export());
+        append_history(&mut file, &mut Session::default(), &[1]).unwrap();
+        append_history(&mut file, &mut Session::default(), &[2]).unwrap();
+        // Drop the second playlist's name row; its entry stays.
+        put16(&mut file.0, 3 * PAGE + PAGE - 4, 1);
+        assert_eq!(playlists(&file.0), vec![(1, "HISTORY 001".into())]);
+        let mut session = Session::default();
+        append_history(&mut file, &mut session, &[3]).unwrap();
+        assert_eq!(session.playlist.unwrap().0, 3);
+        assert_eq!(entries(&file.0), vec![[1, 1, 1], [2, 2, 1], [3, 3, 1]]);
     }
 
     #[test]
