@@ -6,6 +6,7 @@ import argparse
 from contextlib import ExitStack
 from pathlib import Path
 import tempfile
+import time
 
 from check_usbb_beat import paired_frames
 from check_usbb_link import ROOT, TICK_MS, tr
@@ -16,6 +17,7 @@ from check_usbb_sync_transport import (
 from check_usbb_tempo import DSP_PITCH, FOLLOWING, OFF, PICKUP, nudge, signed_pitch, sync_state, toggle_sync
 
 MASTER_TEMPO = 0x0CE6D0E0
+PANEL_LEDS, PC_LED, USB_LED = 0x0C9D07BD, 0x04, 0x80     # status page 2 byte 5, as sent to the panel
 BPM = {"first": (128, 126), "second": (124, 130)}
 
 
@@ -62,13 +64,26 @@ def claim(pool, new, old, new_bpm, old_bpm, what, beat, on=None):
     old.wait("same tempo on both", lambda: abs(effective_bpm(old, old_bpm) - effective_bpm(new, new_bpm)) < 0.05)
     assert abs(effective_bpm(new, new_bpm) - tempo) < 0.3, "the tempo changed with the roles"
     assert symbol(old, "beat_snaps") == snaps, "the old master jumped"
+    lamps(new, True)
+    lamps(old, False)
     print(f"PASS {what}: master at {effective_bpm(new, new_bpm):.2f} BPM, the old master follows", flush=True)
+
+
+def lamps(deck, master):
+    """The master lights PC and USB, any other deck only USB."""
+    want = USB_LED | (PC_LED if master else 0)
+    deck.wait("PC lamp " + ("on" if master else "off"),
+              lambda: deck.rb(PANEL_LEDS) & (USB_LED | PC_LED) == want)
 
 
 def next_track(deck, key="next"):
     track = deck.rh(LOADED_TRACK)
     for _ in range(4):              # the first "prev" goes to the start of the track
         deck.press(key)
+        # The load can take a moment to show; another press would skip a track.
+        pressed = deck.rw(TICK_MS)
+        while deck.rh(LOADED_TRACK) == track and deck.rw(TICK_MS) - pressed < 1000:
+            time.sleep(0.05)
         if deck.rh(LOADED_TRACK) != track:
             break
     deck.wait("another track loaded", lambda: deck.rh(LOADED_TRACK) not in (0, track))
@@ -83,10 +98,14 @@ def settled_ms(deck, ms):
 def check(args, images, work):
     (first_bpm, first_next), (second_bpm, second_next) = BPM["first"], BPM["second"]
     with two_decks(args, images, work) as (pool, first, second, *_):
+        lamps(first, symbol(first, "sync_master"))
+        lamps(second, False)
         # Not following yet: the claim takes the role and nobody is made to follow.
         toggle_sync(first, "master_tempo")
         first.wait("first deck claimed", lambda: symbol(first, "sync_master"))
         assert sync_state(second) == OFF
+        lamps(first, True)
+        lamps(second, False)
         print("PASS a deck without a follower becomes master", flush=True)
         toggle_sync(second, "master_tempo")
         settled_ms(second, 300)
@@ -130,6 +149,11 @@ def check(args, images, work):
         settled_ms(first, 2500)
         assert sync_state(first) in (OFF, PICKUP) and symbol(second, "sync_master")
         print("PASS sync switched off stays off for the next track", flush=True)
+
+        second.press("play")
+        second.wait("the paused deck is no longer master", lambda: not symbol(second, "sync_master"))
+        lamps(second, False)
+        print("PASS the PC lamp follows the master role", flush=True)
 
 
 def main():

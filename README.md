@@ -126,7 +126,7 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 
 ### Choose the master
 
-Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
 
 - **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
 
