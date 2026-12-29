@@ -80,9 +80,9 @@ def next_track(deck, key="next"):
     track = deck.rh(LOADED_TRACK)
     for _ in range(4):              # the first "prev" goes to the start of the track
         deck.press(key)
-        # The load can take a moment to show; another press would skip a track.
+        # A second "next" before the load shows would skip a track. "prev" needs quick presses.
         pressed = deck.rw(TICK_MS)
-        while deck.rh(LOADED_TRACK) == track and deck.rw(TICK_MS) - pressed < 1000:
+        while key == "next" and deck.rh(LOADED_TRACK) == track and deck.rw(TICK_MS) - pressed < 1000:
             time.sleep(0.05)
         if deck.rh(LOADED_TRACK) != track:
             break
