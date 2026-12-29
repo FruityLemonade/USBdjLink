@@ -22,7 +22,7 @@ It has two halves:
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (Standard or Experimental build; both include the link).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal or development build; both include the link).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
@@ -31,7 +31,7 @@ It has two halves:
 
 ### 1. Install the firmware
 
-Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose **Standard**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
+Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose the **normal build**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
 
 ### 2. Build the bridge
 
@@ -117,7 +117,7 @@ If the fader is away from the synced speed when sync ends, the deck shows `MATCH
 
 ### Beat Sync
 
-Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
+Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. For the closest sync, install the same patcher build on both decks. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
 
 - **Nudging the jog** switches the follower to Tempo Sync and keeps your adjustment. **BEAT SELECT + INFO** snaps back to the beat.
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
@@ -174,8 +174,8 @@ The firmware side (`usbb_link`, `usbb_ramdisk`, `usbb_sector` and their build no
 
 | Project | What it is |
 | --- | --- |
-| [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods) | Firmware mods for the CDJ-850 and CDJ-350, and the CDJ-850 browser patcher |
-| [cdj-350-mods](https://github.com/FruityLemonade/cdj-350-mods) | The CDJ-350 browser patcher |
+| [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods) | Firmware mods for the CDJ-850 and their browser patcher |
+| [cdj-350-mods](https://github.com/FruityLemonade/cdj-350-mods) | Firmware mods for the CDJ-350 and their browser patcher |
 | [cdj-850-emulator](https://github.com/FruityLemonade/cdj-850-emulator) | Emulator for the CDJ-850, CDJ-350 and CDJ-400, used to develop and test the mods and this bridge |
 
 ## Licence
