@@ -107,7 +107,7 @@ On a read-only source these edits stay in the bridge's memory, and it prints a w
 
 ### Beat phase meter
 
-Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off.
+Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off. It only shows in USB link mode; when you play from a stick, the INFO pages are the stock ones.
 
 ### Tempo Sync
 
