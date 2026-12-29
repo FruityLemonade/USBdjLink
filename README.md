@@ -109,21 +109,26 @@ On a read-only source these edits stay in the bridge's memory, and it prints a w
 
 Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off.
 
-### Tempo Sync
+### Beat Sync and Tempo Sync
 
-On the deck you want to follow the other, hold **BEAT SELECT** and tap **TEMPO**. It now matches the other deck's tempo, and INFO Page 2 shows `TEMPO SYNC`. Pick a tempo range on the follower that covers the pitch it needs. Press **BEAT SELECT + TEMPO** again to turn sync off.
+Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other. It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
 
-If the fader is away from the synced speed when sync ends, the deck shows `MATCH FADER` and holds the speed until you move the fader across it.
+- **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
+- **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. INFO Page 2 shows `TEMPO SYNC`. To lock the beats again, switch sync off and on.
+- **The tempo fader** has no effect while sync is on. When sync ends, the deck holds the speed (`MATCH FADER`) until you move the fader across it.
+- **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. If the track has no beat grid or is outside the tempo range, the deck says so, and the track after it can sync again. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
 
-### Beat Sync
+Pick a tempo range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
 
-Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. For the closest sync, install the same patcher build on both decks. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
-
-- **Nudging the jog** switches the follower to Tempo Sync and keeps your adjustment. **BEAT SELECT + INFO** snaps back to the beat.
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
 - **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. A press up to a quarter beat late counts for the beat just passed: the deck starts at once and skips ahead by what it missed. Press PLAY again before the beat to cancel.
-- **Master handoff**: when the master pauses or ends its track, a playing follower takes over as master (`SYNC MASTER`) at its current speed.
+
+### Choose the master
+
+Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+
+- **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
 
 ### Browse a LAN player's stick
 

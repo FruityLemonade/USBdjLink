@@ -53,7 +53,7 @@ Each deck regularly sends a shared-metadata exchange for the loaded track. The b
 
 ## Beat phase and sync
 
-About every 32 ms each deck reports its playing state, beat grid position and tempo to the bridge over endpoint 0. The bridge relays the other deck's timing back, which drives the INFO page 2 phase meter. For Tempo Sync and Beat Sync the bridge also assigns roles: one deck is master, one follower at a time follows it. When the master pauses or finishes its track, a playing follower takes over as master at its current speed. Role handling lives in [`src/phase.rs`](../src/phase.rs).
+About every 32 ms each deck reports its playing state, beat grid position and tempo to the bridge over endpoint 0. The bridge relays the other deck's timing back, which drives the INFO page 2 phase meter. For Tempo Sync and Beat Sync the bridge also assigns roles: one deck is master, one follower at a time follows it. When the master pauses or finishes its track, a playing follower takes over as master at its current speed. A playing deck can also claim the role (**BEAT SELECT + MASTER TEMPO**); if it was following, the old master is offered its place. Role handling lives in [`src/phase.rs`](../src/phase.rs).
 
 ## Transports
 

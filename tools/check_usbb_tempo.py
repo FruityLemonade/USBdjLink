@@ -19,6 +19,7 @@ FADER_PITCH = 0x0CE6CA50
 DSP_PITCH = 0x0CE6C932
 DSP_SPEED = 0x0CE6C940
 TEMPO_RANGE = 0x0CE6D0E1
+PANEL_JOG_POSITION = 0x0CE6C988
 K0 = 0x0CE6CA08
 OFF, FOLLOWING, PICKUP = 0, 2, 3
 
@@ -45,7 +46,38 @@ def toggle_sync(deck, key="tempo"):
         deck.press(key)
     finally:
         deck.release("beat_select")
+        deck.wait("BEAT SELECT released", lambda: not deck.rh(deck.symbols["c850_ui_kt"]) & 0x40)
     assert deck.rb(TEMPO_RANGE) == tempo_range
+
+
+def nudge(deck):
+    """Turn the jog rim a little and let go."""
+    position = deck.rh(PANEL_JOG_POSITION)
+
+    def send(message):
+        cdj_panelsock.send(deck.keysock, message)
+
+    def released():
+        nonlocal position
+        position = (position + 80) & 0xFFFF
+        for message in (f"0x09:{position >> 8}:0:lvl", f"0x0a:{position & 255}:0:lvl",
+                        "0x0b:1:0:lvl", "0x0c:22:0:lvl", "0x0d:0xc0:180:or"):
+            send(message)
+        return not deck.rb(deck.symbols["beat_enabled"])
+
+    try:
+        deck.wait("a nudge drops to Tempo Sync", released)
+    finally:
+        send("0x0b:0:0:lvl")
+        send("0x0c:0:0:lvl")
+
+
+def tempo_sync(deck):
+    """BEAT SELECT + TEMPO, then a jog nudge."""
+    toggle_sync(deck)
+    deck.wait("sync engaged", lambda: sync_state(deck) == FOLLOWING)
+    nudge(deck)
+    assert sync_state(deck) == FOLLOWING
 
 
 def expect_pitch(deck, expected, *, address=DSP_PITCH, tolerance=0):
@@ -92,8 +124,7 @@ def check(args, reference_image, follower_image, work):
 
                 before_frame = follower.rw(PLAY_FRAME)
                 before_tick = follower.rw(TICK_MS)
-                toggle_sync(follower)
-                follower.wait("Tempo Sync engaged", lambda: sync_state(follower) == FOLLOWING)
+                tempo_sync(follower)
                 pitch = round((128 / 124 - 1) * 10000)
                 expect_pitch(follower, pitch, tolerance=2)
                 expect_dsp_speed(follower, signed_pitch(follower, DSP_PITCH))
@@ -103,13 +134,14 @@ def check(args, reference_image, follower_image, work):
                 assert 0 < advanced < elapsed * 75 * 1.16 / 1000 + 5, (advanced, elapsed)
                 assert sync_state(reference) == OFF
                 assert signed_pitch(follower, FADER_PITCH) == 0
-                print("PASS 124 BPM follows 128 BPM through the stock DSP rate without a seek", flush=True)
+                print("PASS 124 BPM follows 128 BPM through the stock DSP rate", flush=True)
 
                 toggle_sync(reference)
-                ref_start, _ = reference.display("[PEER SYNC ON]", start=ref_start)
+                ref_start, _ = reference.display("[BEAT SYNC ON]", start=ref_start)
                 assert sync_state(reference) == OFF and sync_state(follower) == FOLLOWING
                 expect_pitch(reference, 0)
-                print("PASS a second Sync request leaves the reference in manual control", flush=True)
+                print("PASS the sync combo on the master sets its next track and leaves it in manual control",
+                      flush=True)
 
                 set_fader(reference, 0x6000)
                 reference.wait("reference pitch changed", lambda: signed_pitch(reference, DSP_PITCH) > 100)
@@ -135,8 +167,7 @@ def check(args, reference_image, follower_image, work):
 
                 set_fader(follower, 0x8000)
                 expect_pitch(follower, 0)
-                toggle_sync(follower)
-                follower.wait("Tempo Sync engaged again", lambda: sync_state(follower) == FOLLOWING)
+                tempo_sync(follower)
                 expect_pitch(follower, pitch, tolerance=2)
                 held = signed_pitch(follower, DSP_PITCH)
                 reference.chord()

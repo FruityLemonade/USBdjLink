@@ -17,6 +17,7 @@ from check_usbb_link import ROOT, TICK_MS, boot, cdj_panelsock, free_udp_port, t
 from check_usbb_phase import DRIVE, PLAY_FRAME, load, phase_page
 from check_usbb_tempo import (
     FOLLOWING, DSP_PITCH, DSP_SPEED, K0, expect_pitch, set_fader, signed_pitch, sync_state,
+    toggle_sync,
 )
 
 BPM = 128
@@ -109,7 +110,7 @@ def check_alignment(pool, reference, follower, work, offset, *, sustain=False):
             raise AssertionError(f"could not establish the intended snap direction from {initial:+.3f} beats")
         ref = first_ref
         started = time.monotonic()
-        follower.key("info", 120)
+        follower.key("tempo", 120)
         with (work / f"alignment-{direction:+d}.csv").open("w", buffering=1) as out:
             out.write("seconds,reference_frame,follower_frame,error_beats,bar_error,snaps,locked\n")
             while (ref - first_ref < 8 * FRAMES_PER_SECOND
@@ -272,9 +273,11 @@ def check(args, image, work):
                 expect_pitch(reference, 0)
                 expect_pitch(follower, 0, tolerance=2)
                 print("PASS the nudged follower tracks changes to the master's BPM", flush=True)
+                toggle_sync(follower)
+                follower.wait("sync off", lambda: sync_state(follower) != FOLLOWING)
                 check_alignment(pool, reference, follower, work, 1.73, sustain=True)
                 follower.display("[PHASE METER]", "[BEAT SYNC]", start=start)
-                print("PASS pressing Beat Sync again snaps to the nearest beat and restores Beat Sync",
+                print("PASS switching sync off and on snaps to the nearest beat and restores Beat Sync",
                       flush=True)
                 check_jog(reference, follower, -1)
         finally:
