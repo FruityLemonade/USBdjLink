@@ -16,7 +16,7 @@ from check_usbb_beat import (
 from check_usbb_link import ROOT, TICK_MS, boot, free_udp_port, tbl, tr
 from check_usbb_phase import DRIVE, PLAY_FRAME, load, phase_page
 from check_usbb_tempo import (
-    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, OFF, PICKUP, signed_pitch, sync_state,
+    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, K0, OFF, PICKUP, signed_pitch, sync_state,
     toggle_sync,
 )
 
@@ -79,8 +79,9 @@ def check_clock_drop(master, follower):
         if not clock or not 0 <= age < 100:
             return False
         master_phase = (clock >> 16) / 1024 + age / (clock & 0xFFFF)
-        # Keep the scheduled start far enough away for the master sample to expire.
-        return 0.75 <= (cue_phase - master_phase) % 1 <= 0.98
+        # Keep the scheduled start far enough away for the master sample to expire,
+        # but not within the last quarter beat, where Play starts at once.
+        return 0.64 <= (cue_phase - master_phase) % 1 <= 0.74
 
     follower.wait("fresh clock early enough in the beat to interrupt Play", time_to_drop_clock)
     follower.key("play", 120)
@@ -111,7 +112,7 @@ def check_start(pool, master, follower):
         return (cue_phase - master_frame / FRAMES_PER_BEAT) % BEATS_PER_BAR
 
     follower.wait("cue phase is more than half a bar away",
-                  lambda: 2.45 <= beats_until_match(master.rw(PLAY_FRAME)) <= 2.85)
+                  lambda: 2.35 <= beats_until_match(master.rw(PLAY_FRAME)) <= 2.65)
     presses = symbol(follower, "quantized_plays")
     snaps = symbol(follower, "beat_snaps")
     pressed_tick = follower.rw(TICK_MS)
@@ -143,6 +144,38 @@ def check_start(pool, master, follower):
             next_sample = started_at + 0.15
         time.sleep(0.005)
     raise AssertionError(("queued Play did not start", queue_trace))
+
+
+def check_late_start(pool, master, follower):
+    """A press just after a matching beat counts for that beat, not the next one."""
+    wait_for_clock(follower)
+    cue_frame = follower.rw(PLAY_FRAME)
+    cue_beat = cue_frame * 124 / 4500
+
+    def late(master_frame):
+        return (master_frame / FRAMES_PER_BEAT - cue_beat) % 1
+
+    follower.wait("master just past a matching beat",
+                  lambda: 0.02 <= late(master.rw(PLAY_FRAME)) <= 0.12)
+    presses = symbol(follower, "quantized_plays")
+    snaps = symbol(follower, "beat_snaps")
+    (_, master_frame), _ = paired_frames(pool, master, follower)
+    lateness = late(master_frame)
+    target_beat = master_frame / FRAMES_PER_BEAT - lateness
+    follower.key("play", 120)
+    # Measure at the snap: the two guests' rates can drift apart afterwards.
+    deadline = time.monotonic() + follower.limit
+    while symbol(follower, "beat_snaps") == snaps and symbol(follower, "quantized_plays") == presses:
+        assert time.monotonic() < deadline, "late Play neither snapped nor queued"
+        time.sleep(0.005)
+    (_, master_frame), (_, frame) = paired_frames(pool, master, follower)
+    behind = (master_frame / FRAMES_PER_BEAT - target_beat) - (frame * 124 / 4500 - cue_beat)
+    assert symbol(follower, "quantized_plays") == presses, \
+        f"late Play waited in the queue and started {behind:+.3f} beats behind"
+    assert abs(behind) <= 0.125, f"follower is {behind:+.3f} beats behind the beat it was started for"
+    # The next key press must not merge with this one.
+    follower.wait("late Play released", lambda: not follower.rw(K0) >> 16 & 0x2000)
+    print(f"PASS Play pressed {lateness:.3f} beat late kept its beat ({behind:+.3f} beat)", flush=True)
 
 
 def check_handoff(deck, stop, *, ending=False):
@@ -255,6 +288,12 @@ def check(args, images, work):
                     arm_follower(second)
                     first.wait("reference is master", lambda: symbol(first, "sync_master"))
                     check_clock_drop(first, second)
+                    second.press("play")
+                    second.wait("follower paused", lambda: second.rb(tbl.STATE_USB) == 5)
+                    second.press("cue")
+                    second.wait("follower cued", lambda: second.rb(tbl.STATE_USB) == 6
+                                and second.rb(AUDIO_STATE) in (5, 6))
+                    check_late_start(pool, first, second)
                     second.press("play")
                     check_start(pool, first, second)
                     check_jog(first, second, 1)

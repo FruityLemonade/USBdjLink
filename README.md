@@ -122,7 +122,7 @@ Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest b
 - **Nudging the jog** switches the follower to Tempo Sync and keeps your adjustment. **BEAT SELECT + INFO** snaps back to the beat.
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
-- **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. Press PLAY again before that beat to cancel.
+- **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. A press up to a quarter beat late counts for the beat just passed: the deck starts at once and skips ahead by what it missed. Press PLAY again before the beat to cancel.
 - **Master handoff**: when the master pauses or ends its track, a playing follower takes over as master (`SYNC MASTER`) at its current speed.
 
 ### Browse a LAN player's stick
