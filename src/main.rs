@@ -44,6 +44,7 @@ mod volumes;
 use std::io;
 use std::path::Path;
 
+const VERSION: &str = concat!("USBdjLink ", env!("CARGO_PKG_VERSION"));
 const USAGE: &str =
     "usage: cdj850-bridge serve EXPORT.img [PORT] | probe [PORT] | read-sector EXPORT.img [PORT]\n\
      cdj850-bridge link [--port PORT]... [LAN] (EXPORT | --drive NAME=PATH)...\n\
@@ -132,6 +133,7 @@ fn run_link(mut args: &[String], emulator: bool) -> io::Result<()> {
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
         }
     }
+    eprintln!("{VERSION}");
     if emulator {
         if relay_ports.is_empty() {
             relay_ports.push(27020);
@@ -147,6 +149,10 @@ fn run() -> io::Result<()> {
     match args.as_slice() {
         [arg] if arg == "--help" || arg == "-h" => {
             println!("{USAGE}");
+            Ok(())
+        }
+        [arg] if arg == "--version" || arg == "-V" => {
+            println!("{VERSION}");
             Ok(())
         }
         [command, rest @ ..] if command == "serve" && (1..=2).contains(&rest.len()) => {

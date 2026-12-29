@@ -53,7 +53,7 @@ Plug a stick with your rekordbox export into the computer and run:
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
+It prints its version first, for example `USBdjLink 0.2.0`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
 
 ```sh
 ./target/release/cdj850-bridge link-usb /path/to/export-folder
