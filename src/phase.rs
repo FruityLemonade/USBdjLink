@@ -18,6 +18,17 @@ const REQUESTED: u8 = 1;
 const BEAT_SYNC: u8 = 2;
 const FOLLOWING: u8 = 4;
 const PLAYING: u8 = 8;
+/// The deck asks to be the master (BEAT SELECT + MASTER TEMPO).
+const CLAIM_MASTER: u8 = 16;
+/// The master asks another deck to take over (the same keys on the master).
+const YIELD_MASTER: u8 = 32;
+/// How long the old master may take to accept the follower role it is offered.
+const OFFER_LEASE: Duration = Duration::from_secs(1);
+/// The lease starts anew while the new master has no tempo to follow, as during
+/// its start-up right after Play, but the offer never stands longer than this.
+const OFFER_LIMIT: Duration = Duration::from_secs(5);
+/// In a request that offers the follower role: follow in Beat Sync, not Tempo Sync.
+const OFFER_BEAT_SYNC: u16 = 0x8000;
 /// The pseudo-deck that stands for a tempo master on the Pro DJ Link LAN.
 const LAN: u32 = u32::MAX;
 
@@ -72,12 +83,21 @@ impl Deck {
     }
 }
 
+/// The follower role, held for an old master that has not asked for it.
+struct Offer {
+    to: u32,
+    until: Instant,
+    limit: Instant,
+    beat_sync: bool,
+}
+
 #[derive(Default)]
 struct Decks {
     decks: BTreeMap<u32, Deck>,
     follower: Option<u32>,
     master: Option<(u32, u16)>,
     master_revision: bool,
+    offer: Option<Offer>,
 }
 
 impl Decks {
@@ -88,6 +108,70 @@ impl Decks {
                 self.master_revision = !self.master_revision;
             }
         }
+    }
+
+    /// The playing deck `id` asks to be the master. If it was following, the
+    /// two swap roles: the old master is offered the follower role, in the same
+    /// sync mode. Until it reports a request of its own the offer is a lease,
+    /// because older firmware ignores it.
+    fn claim_master(&mut self, id: u32, now: Instant) {
+        self.update_master(now);
+        let Some(deck) = self.decks.get(&id) else {
+            return;
+        };
+        let Some(track) = deck.track.filter(|&track| deck.playing(track)) else {
+            return;
+        };
+        // The LAN's master outranks the decks, and it takes no requests.
+        if self.master == Some((id, track)) || self.decks.contains_key(&LAN) {
+            return;
+        }
+        let beat_sync = deck.flags & BEAT_SYNC != 0;
+        let following = self.follower == Some(id) && deck.flags & FOLLOWING != 0;
+        let old = self.master.map(|(old, _)| old);
+        self.offer = None;
+        if self.follower == Some(id) {
+            self.follower = None;
+        }
+        if let Some(old) = old.filter(|old| following && self.decks.contains_key(old)) {
+            self.follower = Some(old);
+            self.offer = Some(Offer {
+                to: old,
+                until: now + OFFER_LEASE,
+                limit: now + OFFER_LIMIT,
+                beat_sync,
+            });
+        }
+        self.set_master(Some((id, track)));
+    }
+
+    /// The master passes the role to its follower, or else to another playing deck.
+    fn yield_master(&mut self, id: u32, now: Instant) {
+        if self.master.is_none_or(|(master, _)| master != id) {
+            return;
+        }
+        let ready = |other: u32| {
+            other != id
+                && self
+                    .decks
+                    .get(&other)
+                    .is_some_and(|deck| deck.track.is_some_and(|track| deck.playing(track)))
+        };
+        let next = self
+            .follower
+            .filter(|&other| ready(other))
+            .or_else(|| self.decks.keys().copied().find(|&other| ready(other)));
+        if let Some(next) = next {
+            self.claim_master(next, now);
+        }
+    }
+
+    /// Whether `id` holds an offer it has yet to take up, and in which mode.
+    fn offered(&self, id: u32, now: Instant) -> Option<bool> {
+        self.offer
+            .as_ref()
+            .filter(|offer| offer.to == id && now <= offer.until && self.follower == Some(id))
+            .map(|offer| offer.beat_sync)
     }
 
     fn update_master(&mut self, now: Instant) {
@@ -109,6 +193,13 @@ impl Decks {
             if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
                 self.follower = None;
                 self.set_master(Some((id, track)));
+            } else if let Some((id, track)) = self.decks.iter().find_map(|(&other, deck)| {
+                let track = deck.track.filter(|&track| deck.playing(track))?;
+                (other != id).then_some((other, track))
+            }) {
+                // The follower waits at its cue while the master plays its
+                // next track, or while another deck plays.
+                self.set_master(Some((id, track)));
             }
             // A follower's playing report can lag just behind a start. Keep
             // the handoff pending while it still requests sync.
@@ -121,7 +212,9 @@ impl Decks {
         self.update_master(now);
         let beat_control = reply_len == BEAT_CONTROL_BYTES;
         let requested = |id| self.decks.get(&id).is_some_and(|deck| deck.requested(now));
-        let owner = self.follower.filter(|&id| requested(id));
+        let owner = self
+            .follower
+            .filter(|&id| requested(id) || self.offered(id, now).is_some());
         let is_master = self.master.is_some_and(|(master, track)| {
             master == id && self.decks.get(&id).is_some_and(|deck| deck.playing(track))
         });
@@ -139,6 +232,11 @@ impl Decks {
             let (phase, period) = sample.at(now)?;
             Some((peer_id, phase, period, sample.bpm100))
         });
+        if peer.is_none() && self.offered(id, now).is_some() {
+            if let Some(offer) = &mut self.offer {
+                offer.until = (now + OFFER_LEASE).min(offer.limit);
+            }
+        }
         let (_, phase, period, bpm100) = peer.unwrap_or_default();
         if reply_len == 16 {
             return (phase, period, false);
@@ -149,7 +247,9 @@ impl Decks {
         self.follower = owner.or_else(|| (requested(id) && peer.is_some()).then_some(id));
         if beat_control && self.master.is_none() {
             if let Some((peer_id, _, _, _)) = peer {
-                if self.follower == Some(id) && self.decks[&id].flags & BEAT_SYNC != 0 {
+                // Tempo Sync too, or a deck that keeps sync on for its next track
+                // would pull the playing follower to its own tempo.
+                if self.follower == Some(id) {
                     let deck = &self.decks[&peer_id];
                     if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
                         self.set_master(Some((peer_id, track)));
@@ -310,16 +410,20 @@ impl<'a> Session<'a> {
         } else {
             16
         };
-        let (phase, index, revision) = self
-            .peers
-            .0
-            .lock()
-            .unwrap()
-            .reference(self.id, start, reply_len);
+        let ((phase, index, revision), offered) = {
+            let mut decks = self.peers.0.lock().unwrap();
+            let reference = decks.reference(self.id, start, reply_len);
+            (reference, decks.offered(self.id, start))
+        };
         self.tag = self.tag.wrapping_add(1);
         // The longer exchange also carries the master revision in bit 12.
         let tag = if reply_len == BEAT_CONTROL_BYTES {
-            (self.tag << 1) | u16::from(revision)
+            let tag = (self.tag << 1) | u16::from(revision);
+            match offered {
+                // An offer spends the top sequence bit on the sync mode.
+                Some(beat_sync) => tag & 7 | if beat_sync { OFFER_BEAT_SYNC >> 12 } else { 0 },
+                None => tag,
+            }
         } else {
             self.tag
         };
@@ -376,7 +480,8 @@ impl<'a> Session<'a> {
         } else {
             None
         };
-        self.peers.0.lock().unwrap().decks.insert(
+        let mut decks = self.peers.0.lock().unwrap();
+        decks.decks.insert(
             self.id,
             Deck {
                 sample,
@@ -385,6 +490,16 @@ impl<'a> Session<'a> {
                 track,
             },
         );
+        if decks.decks[&self.id].requested(end)
+            && decks.offer.as_ref().is_some_and(|offer| offer.to == self.id)
+        {
+            decks.offer = None; // Taken up: an ordinary request from here on.
+        }
+        if flags & CLAIM_MASTER != 0 {
+            decks.claim_master(self.id, end);
+        } else if flags & YIELD_MASTER != 0 {
+            decks.yield_master(self.id, end);
+        }
         Ok(())
     }
 }
@@ -636,6 +751,140 @@ mod tests {
     fn a_session_cannot_take_the_lan_masters_id() {
         let peers = Peers::default();
         assert_ne!(Session::new(&peers, LAN).id, LAN);
+    }
+
+    fn role(decks: &mut Decks, id: u32, now: Instant) -> u16 {
+        decks.reference(id, now, BEAT_CONTROL_BYTES).1 & MASTER
+    }
+
+    #[test]
+    fn a_claiming_follower_swaps_roles_with_the_master() {
+        let now = Instant::now();
+        for beat_sync in [true, false] {
+            let mode = if beat_sync { BEAT_SYNC } else { 0 };
+            let mut decks = Decks::default();
+            decks.decks.insert(1, deck(now, PLAYING));
+            decks
+                .decks
+                .insert(2, deck(now, PLAYING | REQUESTED | FOLLOWING | mode));
+            assert_eq!(role(&mut decks, 2, now), GRANTED);
+            assert_eq!(role(&mut decks, 1, now), MASTER);
+
+            decks.claim_master(2, now);
+            decks.claim_master(2, now); // The flag stays up until the deck sees the role.
+            assert_eq!(decks.master, Some((2, 12)));
+            assert_eq!(role(&mut decks, 2, now), MASTER);
+            assert_eq!(role(&mut decks, 1, now), GRANTED);
+            assert_eq!(decks.offered(1, now), Some(beat_sync));
+
+            // Older firmware lets the offer lapse.
+            let late = now + OFFER_LEASE + Duration::from_millis(1);
+            assert_eq!(decks.offered(1, late), None);
+            assert_eq!(role(&mut decks, 1, late), 0);
+
+            // Taken up in time, it is an ordinary request.
+            decks.claim_master(2, now);
+            decks.follower = Some(1);
+            decks
+                .decks
+                .insert(1, deck(now, PLAYING | REQUESTED | FOLLOWING | mode));
+            assert_eq!(role(&mut decks, 1, late), GRANTED);
+        }
+    }
+
+    #[test]
+    fn an_offer_waits_for_the_new_masters_tempo() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks
+            .decks
+            .insert(2, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        // Deck 2 has just started: it plays, but has no beat clock yet.
+        decks.decks.get_mut(&2).unwrap().sample = None;
+        decks.claim_master(2, now);
+        let mut at = now;
+        while at < now + OFFER_LIMIT {
+            assert_eq!(role(&mut decks, 1, at), GRANTED);
+            at += OFFER_LEASE / 2;
+        }
+        at = now + OFFER_LIMIT + Duration::from_millis(1);
+        assert_eq!(role(&mut decks, 1, at), 0);
+    }
+
+    #[test]
+    fn the_master_passes_its_role_to_a_playing_deck() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, 0));
+        decks.claim_master(1, now);
+        decks.yield_master(1, now);
+        assert_eq!(decks.master, Some((1, 12)), "nobody else plays");
+        decks
+            .decks
+            .insert(2, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        decks.yield_master(1, now);
+        decks.yield_master(1, now); // Still set in the next report: no longer the master.
+        assert_eq!((decks.master, decks.follower), (Some((2, 12)), Some(1)));
+        assert_eq!(decks.offered(1, now), Some(true));
+    }
+
+    #[test]
+    fn a_claim_needs_a_playing_deck_and_no_lan_master() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, 0));
+        decks.claim_master(2, now);
+        assert_eq!(decks.master, None);
+        // Not following: nobody is made to follow the new master.
+        decks.claim_master(1, now);
+        assert_eq!((decks.master, decks.follower), (Some((1, 12)), None));
+        decks.set_lan(lan_beat(now, 0), now);
+        decks.claim_master(1, now);
+        assert_eq!(decks.master, Some((LAN, 0)));
+    }
+
+    #[test]
+    fn a_cued_follower_gets_the_masters_next_track() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks
+            .decks
+            .insert(2, deck(now, REQUESTED | BEAT_SYNC | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        // Stopped, then playing another track, while deck 2 waits at its cue.
+        decks.decks.get_mut(&1).unwrap().flags = 0;
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        let first = decks.decks.get_mut(&1).unwrap();
+        first.flags = PLAYING;
+        first.track = Some(13);
+        assert_eq!(
+            decks.reference(2, now, BEAT_CONTROL_BYTES).1,
+            GRANTED | 3000
+        );
+        assert_eq!(decks.master, Some((1, 13)));
+    }
+
+    #[test]
+    fn a_tempo_sync_follower_takes_over_and_the_old_master_can_follow_it() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks
+            .decks
+            .insert(2, deck(now, PLAYING | REQUESTED | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        // Deck 1 loads its next track with sync still on.
+        let first = decks.decks.get_mut(&1).unwrap();
+        first.flags = REQUESTED;
+        first.track = Some(13);
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+        assert_eq!(role(&mut decks, 1, now), GRANTED);
     }
 
     #[test]

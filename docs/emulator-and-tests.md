@@ -122,7 +122,7 @@ Build an emulator flash with the `usbb_link` mod and its payload map:
   python3 mods/patch_main.py --model cdj850 --flash "$CDJ_EMULATOR/extract/cdj850/flash_cdj850.bin" \
     /tmp/usbdjlink-link-flash.bin usbb_link usbb_link_irq usbb_link_source usbb_link_keys \
     usbb_link_display usbb_phase_display usbb_phase_tx \
-    usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_tempo_flash \
+    usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_master_led usbb_tempo_flash \
     usbb_save_cue usbb_delete_cue usbb_store_memory_cue \
     usbb_remove_memory_cue usbb_remove_legacy_cue usbb_record_history usbb_prepare_toggle
   python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
@@ -163,6 +163,7 @@ All checks take the flash and map built above and run with the emulator's Python
 | `check_usbb_tempo.py` | Tempo Sync on two decks. |
 | `check_usbb_beat.py` | Beat Sync snaps in both directions, sustained lock within one eighth of a beat while downbeats stay offset, and a jog nudge leaving the follower in Tempo Sync. |
 | `check_usbb_sync_transport.py` | Queued Play with and without clock loss, a pause handoff after a jog nudge, and a handoff at natural track end. |
+| `check_usbb_master.py` | BEAT SELECT + MASTER TEMPO on the follower and on the master, in both sync modes, and sync carrying over to the next track on either until it is switched off. |
 | `check_usbb_history.py`, `check_usbb_tag_list.py` | The shared set History and Tag List. |
 | `check_usbb_lan.py`, `check_usbb_lan_master.py`, `check_lan_serve.py` | LAN player media against a loopback NFS server built from prolink. |
 

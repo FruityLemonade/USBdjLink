@@ -16,12 +16,13 @@ from check_usbb_beat import (
 from check_usbb_link import ROOT, TICK_MS, boot, free_udp_port, tbl, tr
 from check_usbb_phase import DRIVE, PLAY_FRAME, load, phase_page
 from check_usbb_tempo import (
-    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, OFF, PICKUP, signed_pitch, sync_state,
+    DSP_PITCH, FOLLOWER_DRIVE, FOLLOWER_TITLE, FOLLOWING, K0, OFF, PICKUP, signed_pitch, sync_state,
     toggle_sync,
 )
 
 TRACK_LENGTH = 0x0C7F650C
 AUDIO_STATE = 0x0C7F6627
+LOADED_TRACK = 0x0C7F6484
 PLAYING = (3, 4)
 ATTACH_ATTEMPTS = 3
 ARMED = 1
@@ -41,7 +42,8 @@ def clock_status(deck):
     )} | {"tick": deck.rw(TICK_MS), "state": deck.rb(tbl.STATE_USB),
           "audio": deck.rb(AUDIO_STATE), "sync": sync_state(deck),
           "frame": deck.rw(PLAY_FRAME), "length": deck.rw(TRACK_LENGTH),
-          "master": symbol(deck, "sync_master"), "plays": symbol(deck, "quantized_plays")}
+          "master": symbol(deck, "sync_master"), "plays": symbol(deck, "quantized_plays"),
+          "snaps": symbol(deck, "beat_snaps"), "jumps": symbol(deck, "beat_jumps")}
 
 
 def wait_for_clock(deck):
@@ -52,7 +54,7 @@ def wait_for_clock(deck):
 def arm_follower(deck):
     for _ in range(3):
         wait_for_clock(deck)
-        toggle_sync(deck, "info")
+        toggle_sync(deck)
         deck.wait("Beat Sync request resolved", lambda: sync_state(deck) != ARMED)
         state = sync_state(deck)
         if state == FOLLOWING:
@@ -79,8 +81,9 @@ def check_clock_drop(master, follower):
         if not clock or not 0 <= age < 100:
             return False
         master_phase = (clock >> 16) / 1024 + age / (clock & 0xFFFF)
-        # Keep the scheduled start far enough away for the master sample to expire.
-        return 0.75 <= (cue_phase - master_phase) % 1 <= 0.98
+        # Keep the scheduled start far enough away for the master sample to expire,
+        # but not within the last quarter beat, where Play starts at once.
+        return 0.64 <= (cue_phase - master_phase) % 1 <= 0.74
 
     follower.wait("fresh clock early enough in the beat to interrupt Play", time_to_drop_clock)
     follower.key("play", 120)
@@ -111,7 +114,7 @@ def check_start(pool, master, follower):
         return (cue_phase - master_frame / FRAMES_PER_BEAT) % BEATS_PER_BAR
 
     follower.wait("cue phase is more than half a bar away",
-                  lambda: 2.45 <= beats_until_match(master.rw(PLAY_FRAME)) <= 2.85)
+                  lambda: 2.35 <= beats_until_match(master.rw(PLAY_FRAME)) <= 2.65)
     presses = symbol(follower, "quantized_plays")
     snaps = symbol(follower, "beat_snaps")
     pressed_tick = follower.rw(TICK_MS)
@@ -143,6 +146,38 @@ def check_start(pool, master, follower):
             next_sample = started_at + 0.15
         time.sleep(0.005)
     raise AssertionError(("queued Play did not start", queue_trace))
+
+
+def check_late_start(pool, master, follower):
+    """A press just after a matching beat counts for that beat, not the next one."""
+    wait_for_clock(follower)
+    cue_frame = follower.rw(PLAY_FRAME)
+    cue_beat = cue_frame * 124 / 4500
+
+    def late(master_frame):
+        return (master_frame / FRAMES_PER_BEAT - cue_beat) % 1
+
+    follower.wait("master just past a matching beat",
+                  lambda: 0.02 <= late(master.rw(PLAY_FRAME)) <= 0.12)
+    presses = symbol(follower, "quantized_plays")
+    snaps = symbol(follower, "beat_snaps")
+    (_, master_frame), _ = paired_frames(pool, master, follower)
+    lateness = late(master_frame)
+    target_beat = master_frame / FRAMES_PER_BEAT - lateness
+    follower.key("play", 120)
+    # Measure at the snap: the two guests' rates can drift apart afterwards.
+    deadline = time.monotonic() + follower.limit
+    while symbol(follower, "beat_snaps") == snaps and symbol(follower, "quantized_plays") == presses:
+        assert time.monotonic() < deadline, "late Play neither snapped nor queued"
+        time.sleep(0.005)
+    (_, master_frame), (_, frame) = paired_frames(pool, master, follower)
+    behind = (master_frame / FRAMES_PER_BEAT - target_beat) - (frame * 124 / 4500 - cue_beat)
+    assert symbol(follower, "quantized_plays") == presses, \
+        f"late Play waited in the queue and started {behind:+.3f} beats behind"
+    assert abs(behind) <= 0.125, f"follower is {behind:+.3f} beats behind the beat it was started for"
+    # The next key press must not merge with this one.
+    follower.wait("late Play released", lambda: not follower.rw(K0) >> 16 & 0x2000)
+    print(f"PASS Play pressed {lateness:.3f} beat late kept its beat ({behind:+.3f} beat)", flush=True)
 
 
 def check_handoff(deck, stop, *, ending=False):
@@ -188,7 +223,20 @@ def check_handoff(deck, stop, *, ending=False):
                          f"{last_playing_frame}/{length})")
 
 
-def check(args, images, work):
+@contextmanager
+def suspended(deck):
+    # Boot and mount one guest at a time. Both guests run in real time
+    # throughout the actual playback and handoff checks.
+    deck.q("stop")
+    try:
+        yield
+    finally:
+        deck.q("cont")
+
+
+@contextmanager
+def two_decks(args, images, work):
+    """Both decks attached to one bridge with their first tracks loaded: the first deck plays, the second is paused."""
     ports = []
     while len(ports) < 2 * ATTACH_ATTEMPTS:
         port = free_udp_port()
@@ -223,16 +271,6 @@ def check(args, images, work):
                     yield deck
                     return
 
-    @contextmanager
-    def suspend(deck):
-        # Boot and mount one guest at a time. Both guests run in real time
-        # throughout the actual playback and handoff checks.
-        deck.q("stop")
-        try:
-            yield
-        finally:
-            deck.q("cont")
-
     with (work / "bridge.log").open("w") as log:
         port_args = [arg for port in ports for arg in ("--port", str(port))]
         bridge = subprocess.Popen([args.bridge, "link", *port_args, "--drive", f"{DRIVE}={images[0]}",
@@ -241,45 +279,55 @@ def check(args, images, work):
         try:
             with ExitStack() as decks, ThreadPoolExecutor(max_workers=2) as pool:
                 first = decks.enter_context(connect(0))
-                with suspend(first):
+                with suspended(first):
                     second = decks.enter_context(connect(1))
                     second.turn(1)
                     start, _ = second.display("tag=01/26/03", f"[{FOLLOWER_DRIVE}]")
                     second_start = load(second, FOLLOWER_DRIVE, FOLLOWER_TITLE, start=start - 1)
                     second.press("play")
                     second.wait("follower paused during setup", lambda: not is_playing(second))
-                with suspend(second):
+                with suspended(second):
                     first_start = load(first)
-
                 try:
-                    arm_follower(second)
-                    first.wait("reference is master", lambda: symbol(first, "sync_master"))
-                    check_clock_drop(first, second)
-                    second.press("play")
-                    check_start(pool, first, second)
-                    check_jog(first, second, 1)
-                    check_handoff(second, first)
-                    phase_page(second, second_start, "SYNC MASTER")
-
-                    first.press("play")
-                    first.wait("former master playing again", lambda: is_playing(first))
-                    assert symbol(second, "sync_master") and not symbol(first, "sync_master")
-                    arm_follower(first)
-                    first.wait("initial snap resolved before monitoring handoff",
-                               lambda: not first.rb(first.symbols["beat_snap_pending"]))
-                    snapped_frame = first.rw(PLAY_FRAME)
-                    first.wait("follower advancing after engagement",
-                               lambda: first.rw(PLAY_FRAME) > snapped_frame + 2)
-                    check_handoff(first, second, ending=True)
-                    phase_page(first, first_start, "SYNC MASTER")
+                    yield pool, first, second, first_start, second_start
                 except (AssertionError, TimeoutError):
                     print(f"Deck 1 timing {clock_status(first)}", flush=True)
                     print(f"Deck 2 timing {clock_status(second)}", flush=True)
                     raise
-                print("PASS INFO Page 2 identifies the promoted master on either deck", flush=True)
         finally:
             bridge.terminate()
             bridge.wait(timeout=5)
+
+
+def check(args, images, work):
+    with two_decks(args, images, work) as (pool, first, second, first_start, second_start):
+        arm_follower(second)
+        first.wait("reference is master", lambda: symbol(first, "sync_master"))
+        check_clock_drop(first, second)
+        second.press("play")
+        second.wait("follower paused", lambda: second.rb(tbl.STATE_USB) == 5)
+        second.press("cue")
+        second.wait("follower cued", lambda: second.rb(tbl.STATE_USB) == 6
+                    and second.rb(AUDIO_STATE) in (5, 6))
+        check_late_start(pool, first, second)
+        second.press("play")
+        check_start(pool, first, second)
+        check_jog(first, second, 1)
+        check_handoff(second, first)
+        phase_page(second, second_start, "SYNC MASTER")
+
+        first.press("play")
+        first.wait("former master playing again", lambda: is_playing(first))
+        assert symbol(second, "sync_master") and not symbol(first, "sync_master")
+        arm_follower(first)
+        first.wait("initial snap resolved before monitoring handoff",
+                   lambda: not first.rb(first.symbols["beat_snap_pending"]))
+        snapped_frame = first.rw(PLAY_FRAME)
+        first.wait("follower advancing after engagement",
+                   lambda: first.rw(PLAY_FRAME) > snapped_frame + 2)
+        check_handoff(first, second, ending=True)
+        phase_page(first, first_start, "SYNC MASTER")
+        print("PASS INFO Page 2 identifies the promoted master on either deck", flush=True)
 
 
 def main():

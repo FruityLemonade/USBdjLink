@@ -22,7 +22,7 @@ It has two halves:
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (Standard or Experimental build; both include the link).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
@@ -31,7 +31,7 @@ It has two halves:
 
 ### 1. Install the firmware
 
-Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose **Standard**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
+Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose the **normal build**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
 
 ### 2. Build the bridge
 
@@ -53,7 +53,7 @@ Plug a stick with your rekordbox export into the computer and run:
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
+It prints its version first, for example `USBdjLink 0.2.0`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
 
 ```sh
 ./target/release/cdj850-bridge link-usb /path/to/export-folder
@@ -107,23 +107,28 @@ On a read-only source these edits stay in the bridge's memory, and it prints a w
 
 ### Beat phase meter
 
-Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off.
+Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off. It only shows in USB link mode; when you play from a stick, the INFO pages are the stock ones.
 
-### Tempo Sync
+### Beat Sync and Tempo Sync
 
-On the deck you want to follow the other, hold **BEAT SELECT** and tap **TEMPO**. It now matches the other deck's tempo, and INFO Page 2 shows `TEMPO SYNC`. Pick a tempo range on the follower that covers the pitch it needs. Press **BEAT SELECT + TEMPO** again to turn sync off.
+Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other. It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
 
-If the fader is away from the synced speed when sync ends, the deck shows `MATCH FADER` and holds the speed until you move the fader across it.
+- **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
+- **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. INFO Page 2 shows `TEMPO SYNC`. To lock the beats again, switch sync off and on.
+- **The tempo fader** has no effect while sync is on. When sync ends, the deck holds the speed (`MATCH FADER`) until you move the fader across it.
+- **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. If the track has no beat grid or is outside the tempo range, the deck says so, and the track after it can sync again. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
 
-### Beat Sync
+Pick a tempo range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
 
-Hold **BEAT SELECT** and tap **INFO** on the follower. It jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
-
-- **Nudging the jog** switches the follower to Tempo Sync and keeps your adjustment. **BEAT SELECT + INFO** snaps back to the beat.
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
-- **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. Press PLAY again before that beat to cancel.
-- **Master handoff**: when the master pauses or ends its track, a playing follower takes over as master (`SYNC MASTER`) at its current speed.
+- **Quantized start**: with Beat Sync and **Quantize** on, pressing **PLAY** on a cued or paused follower starts it on the next matching master beat. A press up to a quarter beat late counts for the beat just passed: the deck starts at once and skips ahead by what it missed. Press PLAY again before the beat to cancel.
+
+### Choose the master
+
+Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+
+- **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
 
 ### Browse a LAN player's stick
 
@@ -164,6 +169,7 @@ More detail: [How USBdjLink works](docs/how-it-works.md) · [Wire protocol and f
 
 ## Development
 
+- [Changelog](CHANGELOG.md)
 - [Running against the emulator](docs/emulator-and-tests.md): every bridge command, how to boot an emulated deck with the link firmware, and the check scripts in `tools/`.
 - [Roadmap](docs/roadmap.md) and the phase checklists in `docs/`.
 - `cargo test --locked` runs the unit tests. CI builds and tests on macOS, Linux and Windows.
@@ -174,8 +180,8 @@ The firmware side (`usbb_link`, `usbb_ramdisk`, `usbb_sector` and their build no
 
 | Project | What it is |
 | --- | --- |
-| [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods) | Firmware mods for the CDJ-850 and CDJ-350, and the CDJ-850 browser patcher |
-| [cdj-350-mods](https://github.com/FruityLemonade/cdj-350-mods) | The CDJ-350 browser patcher |
+| [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods) | Firmware mods for the CDJ-850 and their browser patcher |
+| [cdj-350-mods](https://github.com/FruityLemonade/cdj-350-mods) | Firmware mods for the CDJ-350 and their browser patcher |
 | [cdj-850-emulator](https://github.com/FruityLemonade/cdj-850-emulator) | Emulator for the CDJ-850, CDJ-350 and CDJ-400, used to develop and test the mods and this bridge |
 
 ## Licence
