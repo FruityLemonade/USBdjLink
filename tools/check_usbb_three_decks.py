@@ -22,7 +22,7 @@ from check_usbb_tempo import (
 )
 
 BPMS = (128, 124, 126)
-GRANTED, ROLES = 0x8000, 0xC000     # in the bridge's answer to a deck
+GRANTED, MASTER = 0x8000, 0xC000     # in the bridge's answer to a deck
 
 
 def effective_bpm(deck, base):
@@ -30,17 +30,25 @@ def effective_bpm(deck, base):
 
 
 def role(deck):
-    return deck.rw(deck.symbols["tempo_reference"]) & ROLES
+    return deck.rw(deck.symbols["tempo_reference"]) & MASTER
 
 
-def both_follow(decks):
-    """An emulated deck whose audio stalls misses its start and drops the request: ask again."""
-    for deck in decks[1:]:
-        if sync_state(deck) in (OFF, PICKUP):
+def one_leads(decks):
+    """An emulated deck whose audio stalls loses the lead or drops its request: ask again."""
+    for deck in reversed(decks):
+        # The first request makes one of the other decks the master.
+        led = any(symbol(other, "sync_master") for other in decks if other is not deck)
+        nobody_leads = not any(symbol(other, "sync_master") for other in decks)
+        if sync_state(deck) in (OFF, PICKUP) and (led or nobody_leads and deck is decks[-1]):
             toggle_sync(deck)
             start = deck.rw(TICK_MS)
             deck.wait("an answer", lambda: sync_state(deck) == FOLLOWING or deck.rw(TICK_MS) - start > 3000)
-    return all(sync_state(deck) == FOLLOWING and role(deck) == GRANTED for deck in decks[1:])
+    return settled(decks)
+
+
+def settled(decks):
+    roles = sorted((role(deck), sync_state(deck) == FOLLOWING) for deck in decks)
+    return roles == [(GRANTED, True), (GRANTED, True), (MASTER, False)]
 
 
 def same_tempo(decks):
@@ -94,19 +102,26 @@ def check(args, images, work):
                 deck.press("play")
                 deck.wait("track paused", lambda: not is_playing(deck))
             decks.append(deck)
-        first, second, third = decks
+        third = decks[-1]
         for deck in decks:
             deck.press("play")
             deck.wait("track playing", lambda: is_playing(deck))
         for deck in decks:
             wait_for_clock(deck)
-        third.wait("two decks follow the third", lambda: both_follow(decks))
-        start = third.rw(TICK_MS)
-        third.wait("2 s in sync", lambda: third.rw(TICK_MS) - start > 2000)
-        assert role(second) == role(third) == GRANTED, "a follower lost its role"
-        third.wait("one tempo on all three", lambda: same_tempo(decks))
-        assert symbol(first, "sync_master") and not symbol(first, "sync_wanted"), "the deck without sync leads"
-        print(f"PASS two decks follow the master at {effective_bpm(first, BPMS[0]):.2f} BPM", flush=True)
+        try:
+            third.wait("two decks follow the third", lambda: one_leads(decks))
+            start = third.rw(TICK_MS)
+            third.wait("2 s in sync", lambda: third.rw(TICK_MS) - start > 2000)
+            assert settled(decks), "a deck lost its role"
+            third.wait("one tempo on all three", lambda: same_tempo(decks))
+        except (AssertionError, TimeoutError):
+            for deck, bpm in zip(decks, BPMS):
+                print(f"{bpm}: role {role(deck):#x}, sync state {sync_state(deck)}, "
+                      f"playing {is_playing(deck)}, {effective_bpm(deck, bpm):.2f} BPM", flush=True)
+            raise
+        leader = next(deck for deck in decks if role(deck) == MASTER)
+        index = decks.index(leader)
+        print(f"PASS two decks follow deck {index + 1} at {effective_bpm(leader, BPMS[index]):.2f} BPM", flush=True)
 
 
 def main():

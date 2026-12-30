@@ -164,7 +164,7 @@ All checks take the flash and map built above and run with the emulator's Python
 | `check_usbb_beat.py` | Beat Sync snaps in both directions, sustained lock within one eighth of a beat while downbeats stay offset, and a jog nudge leaving the follower in Tempo Sync. |
 | `check_usbb_sync_transport.py` | Queued Play with and without clock loss, a pause handoff after a jog nudge, and a handoff at natural track end. |
 | `check_usbb_master.py` | BEAT SELECT + MASTER TEMPO on the follower and on the master, in both sync modes, and sync carrying over to the next track on either until it is switched off. |
-| `check_usbb_three_decks.py` | Two decks follow a third at its tempo at the same time. Roles and tempo only: three emulated decks run too slowly to check the beats or a handoff. |
+| `check_usbb_three_decks.py` | Two decks follow a third at its tempo at the same time, whichever leads. Roles and tempo only: three emulated decks run too slowly to check the beats or a handoff. |
 | `check_usbb_history.py`, `check_usbb_tag_list.py` | The shared set History and Tag List. |
 | `check_usbb_lan.py`, `check_usbb_lan_master.py`, `check_lan_serve.py` | LAN player media against a loopback NFS server built from prolink. |
 | `check_lan_sync.sh` | Linux, as root; no emulator. The master role passing between two 850s with made-up reports and a prolink player, over a virtual network cable. |
