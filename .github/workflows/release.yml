@@ -141,7 +141,9 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${MATRIX_TARGET}/release/cdj850-bridge${MATRIX_EXT}" "$STAGE/"
           chmod +x "$STAGE/cdj850-bridge${MATRIX_EXT}"
-          cp README.md "$STAGE/"
+          cp README.md LICENSE "$STAGE/"
+          # These builds include LAN support, whose prolink library is GPL-3.0-only.
+          cp LICENSES/GPL-3.0.txt "$STAGE/LICENSE-GPL-3.0.txt"
           if [ "$INCLUDE_LINUX_TOOLS" = "true" ]; then
             mkdir -p "$STAGE/tools/linux"
             cp tools/linux/70-cdj850-bridge.rules \
@@ -169,6 +171,8 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item "target\$env:MATRIX_TARGET\release\cdj850-bridge$env:MATRIX_EXT" "$stage\"
           Copy-Item "README.md" "$stage\"
+          # Built without LAN support, so GPL-3.0 does not apply here.
+          Copy-Item "LICENSE" "$stage\"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
           "archive=$stage.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
