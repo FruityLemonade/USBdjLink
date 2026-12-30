@@ -114,6 +114,21 @@ Chosen over a single bridge identity: LAN decks see each 850 as its own player, 
 - **Checked on loopback** (one emulated 850, no root): with `--lan-deck-address 127.0.0.1` the 850 joins as player 4 at `127.0.0.1`; with `127.0.0.2`, which is not on `lo0`, the bridge reports that the address cannot be bound. macOS does not deliver broadcasts on `lo0`, so beats and keep-alives cannot be observed there.
 - **Left to verify:** with `sudo ifconfig lo0 alias 127.0.0.2` and `.3`, two 850s as two players, and status and beats as a LAN deck reads them (an observer on another alias, or the NXS2 emulator once it is joined to the host). Then 5b on hardware.
 
+## Status of 5c, 5d and 5e (30 December 2026)
+
+This replaces the parts of the sections above that differ. `sync_with_lan` in `src/lan.rs` now runs the 850s' players and follows the LAN master in one place.
+
+- **Followers.** Every synced 850 follows the master, on the LAN or among the 850s.
+- **Following a LAN master** needs an announced player of ours, so `--lan-serve` or `--lan-deck-address`. `--lan` alone only listens and cannot learn who is master.
+- **Whose master.** The bridge hears its own players' packets. Their numbers are left out before it looks for a LAN master.
+- **Handoff.** An 850's claim sends `0x26` to the holder and takes the role when the holder names that 850 in `0x9f`. A `0x26` from a player is answered with `0x27` and `0x9f`. A master that stops names the next one, in both directions. An 850 keeps naming its successor for at least 100 ms and gives up after 1 s.
+- **First master.** With other players on the network and no master, a playing 850 becomes master.
+- **Loaded track.** The rekordbox ID comes from the shared-metadata exchange, about once a second. The source is the bridge's served slot or the LAN player's slot. A drive that is not on the network is announced as the 850's own USB slot, which other players cannot browse.
+- **Addresses.** An 850's address must be lower than the computer's. prolink sends the final number claim from the computer's own address and hears it back; it lets the lower address win, so with a higher alias an 850 loses every number to itself.
+- **Status sockets.** Without `patches/0001`, unicast status and `0x26` for one of our players can arrive at another. Each player therefore has its own monitor, and the bridge combines what they hear. Media queries are not covered by this, so using `--lan-serve` and `--lan-deck-address` together still wants the patch.
+- **Checked** with `tools/check_lan_sync.sh`: two 850s with made-up reports and a prolink player in another network namespace on Linux. **Not checked:** a real player, macOS, the emulated firmware's side of a LAN handoff.
+- **Open:** `0x2a`, pitch (still sent as 0% with the effective tempo as the track tempo), a mixer as master, and the sync counter some documents describe.
+
 ## Proposed order
 
 1. **5a Serve:** run a `VirtualPlayer` in the bridge with `--lan-serve`, mount the bridge's macOS-volume drives on it, and answer the Tag List from the bridge's shared list. Exit: a LAN deck browses, loads and plays a computer export while an 850 plays from the same drive.

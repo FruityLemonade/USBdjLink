@@ -134,9 +134,25 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 
 ### Choose the master
 
-Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to another playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older, or that a player on the LAN is the master and did not hand the role over.
 
-- **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
+- **More than two decks**: every deck with sync on follows the master. This has not been tested with three real decks yet.
+- **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed, and any other followers follow it. If sync is on for the old master, it follows with its next track.
+
+### Sync with LAN players
+
+**Not tested with a real player yet**, only with a simulated one. Each CDJ-850 can join a Pro DJ Link network as a player of its own, so that it follows the master there, and other players can follow it. **MASTER** on a player and **BEAT SELECT + MASTER TEMPO** on an 850 take the role from each other.
+
+Each 850 needs its own address on the computer's network interface. It has to be free, in the same network and lower than the computer's address. On a Mac at `169.254.20.9`, for two 850s:
+
+```sh
+sudo ifconfig en5 alias 169.254.20.2 netmask 255.255.255.255
+sudo ifconfig en5 alias 169.254.20.3 netmask 255.255.255.255
+sudo ./target/release/cdj850-bridge link-usb --auto-usb --lan-interface en5 \
+  --lan-deck-address 169.254.20.2,169.254.20.3
+```
+
+The addresses are gone after a restart. Players have the numbers 1 to 4, so two 850s leave room for two others. Close rekordbox first: it uses the same network ports.
 
 ### Browse a LAN player's stick
 
@@ -146,7 +162,7 @@ Add `--lan` to list the USB and SD media of Pro DJ Link players on the same netw
 sudo ./target/release/cdj850-bridge link-usb --auto-usb --lan
 ```
 
-Use `--lan-interface en5` to pick the network interface. The bridge only listens; it never joins the network as a player. A player's media is read-only, and only the files its `export.pdb` names (music, analysis, artwork) are visible. Ejecting the stick on the player removes it from the list within a few seconds. This has so far run only in the emulator against a simulated player.
+Use `--lan-interface en5` to pick the network interface. With `--lan` alone the bridge only listens; it never joins the network as a player. A player's media is read-only, and only the files its `export.pdb` names (music, analysis, artwork) are visible. Ejecting the stick on the player removes it from the list within a few seconds. This has so far run only in the emulator against a simulated player.
 
 ## Linux and Windows
 

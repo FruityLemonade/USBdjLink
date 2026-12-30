@@ -166,8 +166,9 @@ All checks take the flash and map built above and run with the emulator's Python
 | `check_usbb_master.py` | BEAT SELECT + MASTER TEMPO on the follower and on the master, in both sync modes, and sync carrying over to the next track on either until it is switched off. |
 | `check_usbb_history.py`, `check_usbb_tag_list.py` | The shared set History and Tag List. |
 | `check_usbb_lan.py`, `check_usbb_lan_master.py`, `check_lan_serve.py` | LAN player media against a loopback NFS server built from prolink. |
+| `check_lan_sync.sh` | Linux, as root; no emulator. The master role passing between two 850s with made-up reports and a prolink player, over a virtual network cable. |
 
-Every check script also needs `CDJ_MODS`, which supplies `trace_block_layer.py`. The two-deck sync checks use QEMU's real-time clock mode. Pass `--work-dir` to keep the logs and panel captures.
+Every Python check script also needs `CDJ_MODS`, which supplies `trace_block_layer.py`. The two-deck sync checks use QEMU's real-time clock mode. Pass `--work-dir` to keep the logs and panel captures.
 
 ## Unit tests
 

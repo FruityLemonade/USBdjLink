@@ -56,7 +56,8 @@ const USAGE: &str =
      folders and sticks to those players as a player's USB and SD slots;\n\
      --lan-interface lo0 serves on loopback only, for tests. --lan-deck-address\n\
      puts each connected 850 on the network as a player at one of these\n\
-     addresses, which must be aliases on the interface already.";
+     addresses, which must be aliases on the interface already and lower than\n\
+     the computer's own address there.";
 
 fn port(arg: Option<&String>, default: u16) -> io::Result<u16> {
     arg.map_or(Ok(default), |arg| {

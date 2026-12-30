@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use crate::link::Transport;
 use crate::wave::Master;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const INTERVAL: Duration = Duration::from_millis(32);
@@ -69,6 +69,17 @@ struct Deck {
     seen: Instant,
     flags: u8,
     track: Option<u16>,
+    loaded: Option<Loaded>,
+}
+
+/// The rekordbox track a deck has loaded, and the drive it came from.
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Loaded {
+    /// The drive's key in the drive list (see `link::drive_key`).
+    pub drive: Arc<str>,
+    /// The track's rekordbox ID on that drive.
+    pub id: u32,
 }
 
 impl Deck {
@@ -84,7 +95,7 @@ impl Deck {
     }
 }
 
-/// The follower role, held for an old master that has not asked for it.
+/// A follower role, held for an old master that has not asked for it.
 struct Offer {
     to: u32,
     until: Instant,
@@ -95,18 +106,24 @@ struct Offer {
 #[derive(Default)]
 struct Decks {
     decks: BTreeMap<u32, Deck>,
-    follower: Option<u32>,
+    /// Every deck that follows the master.
+    followers: BTreeSet<u32>,
     master: Option<(u32, u16)>,
     master_revision: bool,
     offer: Option<Offer>,
+    /// A deck that asked for the master role while a LAN player holds it.
+    lan_claim: Option<(u32, Instant)>,
+    /// The master, asking to pass its role on when no other 850 can take it.
+    lan_yield: Option<(u32, Instant)>,
 }
 
 impl Decks {
     fn set_master(&mut self, master: Option<(u32, u16)>) {
         if self.master != master {
             self.master = master;
-            if master.is_some() {
+            if let Some((id, _)) = master {
                 self.master_revision = !self.master_revision;
+                self.followers.remove(&id);
             }
         }
     }
@@ -114,7 +131,7 @@ impl Decks {
     /// The playing deck `id` asks to be the master. If it was following, the
     /// two swap roles: the old master is offered the follower role, in the same
     /// sync mode. Until it reports a request of its own the offer is a lease,
-    /// because older firmware ignores it.
+    /// because older firmware ignores it. Every other follower follows on.
     fn claim_master(&mut self, id: u32, now: Instant) {
         self.update_master(now);
         let Some(deck) = self.decks.get(&id) else {
@@ -123,19 +140,20 @@ impl Decks {
         let Some(track) = deck.track.filter(|&track| deck.playing(track)) else {
             return;
         };
-        // The LAN's master outranks the decks, and it takes no requests.
-        if self.master == Some((id, track)) || self.decks.contains_key(&LAN) {
+        if self.decks.contains_key(&LAN) {
+            // The LAN's master outranks the decks: it has to be asked first.
+            self.lan_claim = Some((id, now));
+            return;
+        }
+        if self.master == Some((id, track)) {
             return;
         }
         let beat_sync = deck.flags & BEAT_SYNC != 0;
-        let following = self.follower == Some(id) && deck.flags & FOLLOWING != 0;
+        let following = self.followers.contains(&id) && deck.flags & FOLLOWING != 0;
         let old = self.master.map(|(old, _)| old);
         self.offer = None;
-        if self.follower == Some(id) {
-            self.follower = None;
-        }
         if let Some(old) = old.filter(|old| following && self.decks.contains_key(old)) {
-            self.follower = Some(old);
+            self.followers.insert(old);
             self.offer = Some(Offer {
                 to: old,
                 until: now + OFFER_LEASE,
@@ -146,7 +164,7 @@ impl Decks {
         self.set_master(Some((id, track)));
     }
 
-    /// The master passes the role to its follower, or else to another playing deck.
+    /// The master passes the role to a follower, or else to another playing deck.
     fn yield_master(&mut self, id: u32, now: Instant) {
         if self.master.is_none_or(|(master, _)| master != id) {
             return;
@@ -159,11 +177,14 @@ impl Decks {
                     .is_some_and(|deck| deck.track.is_some_and(|track| deck.playing(track)))
         };
         let next = self
-            .follower
-            .filter(|&other| ready(other))
-            .or_else(|| self.decks.keys().copied().find(|&other| ready(other)));
-        if let Some(next) = next {
-            self.claim_master(next, now);
+            .followers
+            .iter()
+            .chain(self.decks.keys())
+            .copied()
+            .find(|&other| ready(other));
+        match next {
+            Some(next) => self.claim_master(next, now),
+            None => self.lan_yield = Some((id, now)),
         }
     }
 
@@ -171,7 +192,7 @@ impl Decks {
     fn offered(&self, id: u32, now: Instant) -> Option<bool> {
         self.offer
             .as_ref()
-            .filter(|offer| offer.to == id && now <= offer.until && self.follower == Some(id))
+            .filter(|offer| offer.to == id && now <= offer.until && self.followers.contains(&id))
             .map(|offer| offer.beat_sync)
     }
 
@@ -184,42 +205,53 @@ impl Decks {
             // on a new report or disconnect, while the beat clock ages out.
             return;
         }
-        let candidate = self.follower.and_then(|id| {
-            let deck = self.decks.get(&id)?;
-            // A jog nudge clears Beat Sync while the deck still follows the
-            // master's tempo. It remains eligible to take over.
-            (deck.flags & FOLLOWING != 0 && deck.requested(now)).then_some((id, deck))
-        });
-        if let Some((id, deck)) = candidate {
-            if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
-                self.follower = None;
-                self.set_master(Some((id, track)));
-            } else if let Some((id, track)) = self.decks.iter().find_map(|(&other, deck)| {
-                let track = deck.track.filter(|&track| deck.playing(track))?;
-                (other != id).then_some((other, track))
-            }) {
-                // The follower waits at its cue while the master plays its
-                // next track, or while another deck plays.
-                self.set_master(Some((id, track)));
-            }
-            // A follower's playing report can lag just behind a start. Keep
-            // the handoff pending while it still requests sync.
-        } else {
+        // A jog nudge clears Beat Sync while a deck still follows the
+        // master's tempo. It remains eligible to take over.
+        let candidates: Vec<u32> = self
+            .followers
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.decks
+                    .get(id)
+                    .is_some_and(|deck| deck.flags & FOLLOWING != 0 && deck.requested(now))
+            })
+            .collect();
+        let playing = |id: &u32| {
+            let deck = self.decks.get(id)?;
+            Some((*id, deck.track.filter(|&track| deck.playing(track))?))
+        };
+        // A playing follower takes over, and the others follow it. While they
+        // all wait at their cues, the master may play its next track, or
+        // another deck may play.
+        let next = candidates
+            .iter()
+            .find_map(playing)
+            .or_else(|| self.decks.keys().find_map(playing));
+        if candidates.is_empty() {
             self.set_master(None);
+        } else if next.is_some() {
+            self.set_master(next);
         }
+        // Otherwise a follower's playing report can lag just behind a start.
+        // Keep the handoff pending while it still requests sync.
     }
 
     fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
         self.update_master(now);
         let beat_control = reply_len == BEAT_CONTROL_BYTES;
         let requested = |id| self.decks.get(&id).is_some_and(|deck| deck.requested(now));
-        let owner = self
-            .follower
-            .filter(|&id| requested(id) || self.offered(id, now).is_some());
+        let wants = requested(id);
+        let followers: BTreeSet<u32> = self
+            .followers
+            .iter()
+            .copied()
+            .filter(|&id| requested(id) || self.offered(id, now).is_some())
+            .collect();
         let is_master = self.master.is_some_and(|(master, track)| {
             master == id && self.decks.get(&id).is_some_and(|deck| deck.playing(track))
         });
-        let peer = self.decks.iter().find_map(|(&peer_id, deck)| {
+        let peers = self.decks.iter().filter_map(|(&peer_id, deck)| {
             if peer_id == id
                 || (!is_master
                     && self
@@ -233,6 +265,8 @@ impl Decks {
             let (phase, period) = sample.at(now)?;
             Some((peer_id, phase, period, sample.bpm100))
         });
+        // Without a master, a deck that does not ask to follow is the one to lead.
+        let peer = peers.min_by_key(|&(peer_id, ..)| self.master.is_none() && requested(peer_id));
         if peer.is_none() && self.offered(id, now).is_some() {
             if let Some(offer) = &mut self.offer {
                 offer.until = (now + OFFER_LEASE).min(offer.limit);
@@ -245,32 +279,37 @@ impl Decks {
         if beat_control && is_master {
             return (phase, MASTER | wire_bpm(bpm100), self.master_revision);
         }
-        self.follower = owner.or_else(|| (requested(id) && peer.is_some()).then_some(id));
-        if beat_control && self.master.is_none() {
+        self.followers = followers;
+        if beat_control && wants && self.master.is_none() {
             if let Some((peer_id, _, _, _)) = peer {
                 // Tempo Sync too, or a deck that keeps sync on for its next track
                 // would pull the playing follower to its own tempo.
-                if self.follower == Some(id) {
-                    let deck = &self.decks[&peer_id];
-                    if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
-                        self.set_master(Some((peer_id, track)));
-                    }
+                let deck = &self.decks[&peer_id];
+                if let Some(track) = deck.track.filter(|&track| deck.playing(track)) {
+                    self.set_master(Some((peer_id, track)));
                 }
             }
         }
-        let role = match self.follower {
-            Some(follower) if follower == id => GRANTED,
-            Some(_) => BUSY,
-            None => 0,
+        // Every deck that asks follows the master. Older firmware reports no
+        // transport state, so it has no master, and two decks that follow each
+        // other would drift: there, one follows at a time.
+        let free = self.master.is_some() || self.followers.iter().all(|&other| other == id);
+        if wants && peer.is_some() && free {
+            self.followers.insert(id);
+        }
+        let role = if self.followers.contains(&id) {
+            GRANTED
+        } else if free {
+            0
+        } else {
+            BUSY
         };
         (phase, role | wire_bpm(bpm100), self.master_revision)
     }
 
     fn forget(&mut self, id: u32) {
         self.decks.remove(&id);
-        if self.follower == Some(id) {
-            self.follower = None;
-        }
+        self.followers.remove(&id);
     }
 }
 
@@ -280,7 +319,7 @@ fn wire_bpm(bpm100: u16) -> u16 {
 
 /// A beat from the tempo master on the Pro DJ Link LAN.
 #[cfg_attr(not(feature = "lan"), allow(dead_code))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LanBeat {
     /// When the beat happened.
     pub at: Instant,
@@ -288,12 +327,14 @@ pub(crate) struct LanBeat {
     pub beat_in_bar: u8,
     /// The master's effective tempo (track tempo times pitch), × 100.
     pub bpm100: u16,
+    /// The master's player number.
+    pub player: u8,
 }
 
 #[cfg_attr(not(feature = "lan"), allow(dead_code))]
 impl Decks {
-    /// A LAN tempo master outranks the decks' own: the network has one master,
-    /// and until the decks announce themselves they cannot claim it there.
+    /// A LAN tempo master outranks the decks' own: the network has one master.
+    /// A deck gets the role from it with [`Self::take_from_lan`].
     /// When it goes, a synced deck that is playing takes over as usual.
     fn set_lan(&mut self, beat: Option<LanBeat>, now: Instant) {
         let Some(beat) = beat.filter(|beat| beat.bpm100 >= 2000 && beat.beat_in_bar < 4) else {
@@ -316,19 +357,46 @@ impl Decks {
                 }),
                 seen: now,
                 flags: PLAYING,
-                track: Some(0),
+                track: Some(beat.player.into()),
+                loaded: None,
             },
         );
-        if self.follower == Some(LAN) {
-            self.follower = None;
+        // Another player taking over on the LAN counts as a new master.
+        self.set_master(Some((LAN, beat.player.into())));
+    }
+
+    /// The LAN's master hands its role to deck `id`. False if it is not playing.
+    fn take_from_lan(&mut self, id: u32) -> bool {
+        let track = self
+            .decks
+            .get(&id)
+            .and_then(|deck| deck.track.filter(|&track| deck.playing(track)));
+        if let Some(track) = track {
+            self.lan_claim = None;
+            self.offer = None;
+            self.decks.remove(&LAN);
+            self.set_master(Some((id, track)));
         }
-        self.set_master(Some((LAN, 0)));
+        track.is_some()
+    }
+
+    /// Give the LAN a master to follow: with none anywhere, a playing deck leads.
+    fn lead(&mut self, now: Instant) {
+        self.update_master(now);
+        if self.master.is_none() {
+            let playing = self.decks.iter().find_map(|(&id, deck)| {
+                let track = deck.track.filter(|&track| deck.playing(track))?;
+                deck.sample.as_ref()?.at(now)?;
+                Some((id, track))
+            });
+            self.set_master(playing);
+        }
     }
 }
 
 /// What one 850 is doing, as LAN decks should see it.
 #[cfg_attr(not(feature = "lan"), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DeckState {
     /// The deck's session id.
     pub id: u32,
@@ -340,6 +408,8 @@ pub(crate) struct DeckState {
     pub bpm100: Option<u16>,
     /// Place in the bar now, 0..4096 with 1024 a beat, from the 850's own grid.
     pub phase: Option<u16>,
+    /// What the deck has loaded, once it has said so.
+    pub loaded: Option<Loaded>,
 }
 
 #[cfg_attr(not(feature = "lan"), allow(dead_code))]
@@ -362,6 +432,7 @@ impl Decks {
                         .is_some_and(|(master, track)| master == id && deck.playing(track)),
                     bpm100: clock.map(|(_, bpm100)| bpm100),
                     phase: clock.map(|(phase, _)| phase),
+                    loaded: deck.loaded.clone(),
                 }
             })
             .collect()
@@ -394,9 +465,65 @@ impl Peers {
         self.0.lock().unwrap().set_lan(beat, Instant::now());
     }
 
+    /// The 850 whose DJ is asking for the master role a LAN player holds.
+    pub(crate) fn lan_claim(&self) -> Option<u32> {
+        recent(self.0.lock().unwrap().lan_claim)
+    }
+
+    /// The 850 that is master and asks a LAN player to take over.
+    pub(crate) fn lan_yield(&self) -> Option<u32> {
+        recent(self.0.lock().unwrap().lan_yield)
+    }
+
+    /// The LAN's master hands its role to this 850. False if it is not playing.
+    pub(crate) fn take_from_lan(&self, id: u32) -> bool {
+        self.0.lock().unwrap().take_from_lan(id)
+    }
+
+    /// Make a playing 850 the master if there is none, so LAN players can follow.
+    pub(crate) fn lead(&self) {
+        self.0.lock().unwrap().lead(Instant::now());
+    }
+
     /// Each connected 850's state now, for announcing it on the LAN.
     pub(crate) fn states(&self) -> Vec<DeckState> {
         self.0.lock().unwrap().states(Instant::now())
+    }
+}
+
+/// A button press the deck still reports: it repeats it with every exchange.
+#[cfg_attr(not(feature = "lan"), allow(dead_code))]
+fn recent(press: Option<(u32, Instant)>) -> Option<u32> {
+    press.filter(|(_, at)| at.elapsed() <= MAX_AGE).map(|(id, _)| id)
+}
+
+#[cfg(all(test, feature = "lan"))]
+impl Peers {
+    /// Stand in for a deck's report, `beats` into its track.
+    pub(crate) fn report(&self, id: u32, playing: bool, sync: bool, claim: bool, bpm100: u16, beats: f64) {
+        let now = Instant::now();
+        let mut flags = 0;
+        for (on, flag) in [
+            (playing, PLAYING),
+            (sync, REQUESTED | BEAT_SYNC | FOLLOWING),
+            (claim, CLAIM_MASTER),
+        ] {
+            flags |= if on { flag } else { 0 };
+        }
+        let mut decks = self.0.lock().unwrap();
+        let sample = playing.then(|| Sample {
+            at: now,
+            phase: (beats * f64::from(BEAT)) as u32 as u16 & BAR_MASK,
+            period_ms: (6_000_000 / u32::from(bpm100)) as u16,
+            bpm100,
+            max_age: MAX_AGE,
+        });
+        let loaded = Some(Loaded { drive: "drive 1".into(), id: 100 + id });
+        decks.decks.insert(id, Deck { sample, seen: now, flags, track: Some(id as u16), loaded });
+        if claim {
+            decks.claim_master(id, now);
+        }
+        decks.reference(id, now, BEAT_CONTROL_BYTES);
     }
 }
 
@@ -404,17 +531,30 @@ pub(crate) struct Session<'a> {
     peers: &'a Peers,
     id: u32,
     tag: u16,
+    loaded: Option<Loaded>,
 }
 
 impl<'a> Session<'a> {
     pub(crate) fn new(peers: &'a Peers, id: u32) -> Self {
         // The hello's random id must not be the LAN master's.
         let id = if id == LAN { id ^ 1 } else { id };
-        Self { peers, id, tag: 0 }
+        Self {
+            peers,
+            id,
+            tag: 0,
+            loaded: None,
+        }
     }
 
     pub(crate) fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Report the deck's loaded track with its next phase sample.
+    pub(crate) fn set_loaded(&mut self, loaded: Option<&Loaded>) {
+        if self.loaded.as_ref() != loaded {
+            self.loaded = loaded.cloned();
+        }
     }
 
     fn clear(&self) {
@@ -508,6 +648,7 @@ impl<'a> Session<'a> {
                 seen: end,
                 flags,
                 track,
+                loaded: self.loaded.clone(),
             },
         );
         if decks.decks[&self.id].requested(end)
@@ -559,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn only_one_deck_can_follow_and_it_drops_its_grant_when_it_leaves() {
+    fn without_a_master_one_deck_follows_and_drops_its_grant_when_it_leaves() {
         let now = Instant::now();
         let mut decks = Decks::default();
         for id in [1, 2] {
@@ -576,13 +717,14 @@ mod tests {
                     seen: now,
                     flags: REQUESTED,
                     track: None,
+                    loaded: None,
                 },
             );
         }
         assert_eq!(decks.reference(2, now, 20), (1, GRANTED | 3000, false));
         assert_eq!(decks.reference(1, now, 20), (2, BUSY | 3000, false));
         decks.forget(2);
-        assert_eq!(decks.follower, None);
+        assert!(decks.followers.is_empty());
         assert_eq!(decks.reference(1, now, 20), (0, 0, false));
     }
 
@@ -605,6 +747,7 @@ mod tests {
                         seen: now,
                         flags: PLAYING,
                         track: Some(12),
+                        loaded: None,
                     },
                 );
             }
@@ -654,7 +797,7 @@ mod tests {
                 (0, MASTER, false)
             );
             assert_eq!(decks.master, Some((2, 12)));
-            assert_eq!(decks.follower, None);
+            assert!(decks.followers.is_empty());
 
             decks.decks.get_mut(&1).unwrap().flags = PLAYING;
             assert_eq!(
@@ -677,6 +820,7 @@ mod tests {
             seen: now,
             flags,
             track: Some(12),
+            loaded: None,
         }
     }
 
@@ -685,6 +829,7 @@ mod tests {
             at,
             beat_in_bar,
             bpm100: 12800,
+            player: 2,
         })
     }
 
@@ -706,6 +851,7 @@ mod tests {
                     master: true,
                     bpm100: Some(12000),
                     phase: Some(256),
+                    loaded: None,
                 },
                 DeckState {
                     id: 2,
@@ -714,6 +860,7 @@ mod tests {
                     master: false,
                     bpm100: Some(12000),
                     phase: Some(256),
+                    loaded: None,
                 },
             ]
         );
@@ -733,7 +880,7 @@ mod tests {
         let mut decks = Decks::default();
         decks.decks.insert(1, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
         decks.set_lan(lan_beat(now, 2), now);
-        assert_eq!(decks.master, Some((LAN, 0)));
+        assert_eq!(decks.master, Some((LAN, 2)));
         // 128 BPM is a 468 ms beat; 117 ms later the phase is 2.25 beats.
         let (phase, index, _) =
             decks.reference(1, now + Duration::from_millis(117), BEAT_CONTROL_BYTES);
@@ -758,7 +905,7 @@ mod tests {
 
         decks.set_lan(lan_beat(now, 0), now);
         let (_, index, _) = decks.reference(1, now, BEAT_CONTROL_BYTES);
-        assert_eq!(index & MASTER, BUSY, "deck 1 is no longer master; deck 2 follows");
+        assert_eq!(index & MASTER, 0, "deck 1 is no longer master, and may follow too");
         assert_eq!(decks.reference(2, now, BEAT_CONTROL_BYTES).1, GRANTED | 3200);
 
         // The LAN master stops: the synced, playing deck takes over.
@@ -804,7 +951,7 @@ mod tests {
 
             // Taken up in time, it is an ordinary request.
             decks.claim_master(2, now);
-            decks.follower = Some(1);
+            decks.followers = BTreeSet::from([1]);
             decks
                 .decks
                 .insert(1, deck(now, PLAYING | REQUESTED | FOLLOWING | mode));
@@ -848,7 +995,8 @@ mod tests {
         assert_eq!(role(&mut decks, 2, now), GRANTED);
         decks.yield_master(1, now);
         decks.yield_master(1, now); // Still set in the next report: no longer the master.
-        assert_eq!((decks.master, decks.follower), (Some((2, 12)), Some(1)));
+        assert_eq!(decks.master, Some((2, 12)));
+        assert_eq!(decks.followers, BTreeSet::from([1]));
         assert_eq!(decks.offered(1, now), Some(true));
     }
 
@@ -862,10 +1010,11 @@ mod tests {
         assert_eq!(decks.master, None);
         // Not following: nobody is made to follow the new master.
         decks.claim_master(1, now);
-        assert_eq!((decks.master, decks.follower), (Some((1, 12)), None));
+        assert_eq!(decks.master, Some((1, 12)));
+        assert!(decks.followers.is_empty());
         decks.set_lan(lan_beat(now, 0), now);
         decks.claim_master(1, now);
-        assert_eq!(decks.master, Some((LAN, 0)));
+        assert_eq!(decks.master, Some((LAN, 2)));
     }
 
     #[test]
@@ -931,6 +1080,7 @@ mod tests {
                         seen: now,
                         flags: PLAYING,
                         track: Some(12),
+                        loaded: None,
                     },
                 );
             }
@@ -956,7 +1106,115 @@ mod tests {
             let (_, index, _) = decks.reference(2, at, BEAT_CONTROL_BYTES);
             assert_eq!(index, MASTER, "{exit:?}");
             assert_eq!(decks.master, Some((2, 12)), "{exit:?}");
-            assert_eq!(decks.follower, None, "{exit:?}");
+            assert!(decks.followers.is_empty(), "{exit:?}");
         }
+    }
+
+    #[test]
+    fn every_deck_that_asks_follows_the_master() {
+        let now = Instant::now();
+        let sync = PLAYING | REQUESTED | BEAT_SYNC;
+        let mut decks = Decks::default();
+        // The master has the highest id, so order alone cannot pick it.
+        decks.decks.insert(1, deck(now, sync));
+        decks.decks.insert(2, deck(now, sync));
+        decks.decks.insert(3, deck(now, sync));
+        decks.decks.insert(4, deck(now, PLAYING));
+        for id in 1..=3 {
+            assert_eq!(role(&mut decks, id, now), GRANTED, "deck {id}");
+            assert_eq!(decks.master, Some((4, 12)));
+        }
+        assert_eq!(role(&mut decks, 4, now), MASTER);
+        for id in 1..=3 {
+            decks.decks.get_mut(&id).unwrap().flags |= FOLLOWING;
+        }
+
+        // Deck 2 claims: the old master is offered its place, the rest follow on.
+        decks.claim_master(2, now);
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+        for id in [1, 3, 4] {
+            assert_eq!(role(&mut decks, id, now), GRANTED, "deck {id}");
+        }
+        assert_eq!(decks.offered(4, now), Some(true));
+
+        // The master stops: one follower takes over, the other follows it.
+        decks.forget(4);
+        decks.decks.get_mut(&2).unwrap().flags = 0;
+        assert_eq!(role(&mut decks, 3, now), GRANTED);
+        assert_eq!(decks.master, Some((1, 12)));
+        assert_eq!(role(&mut decks, 1, now), MASTER);
+
+        // One follower leaving does not touch the other.
+        decks.decks.insert(2, deck(now, sync));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        decks.decks.get_mut(&3).unwrap().flags = PLAYING;
+        assert_eq!(role(&mut decks, 3, now), 0);
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        assert_eq!(decks.followers, BTreeSet::from([2]));
+    }
+
+    #[test]
+    fn a_playing_follower_takes_over_before_one_waiting_at_its_cue() {
+        let now = Instant::now();
+        let sync = REQUESTED | BEAT_SYNC | FOLLOWING;
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, sync));
+        decks.decks.insert(2, deck(now, PLAYING | sync));
+        decks.decks.insert(3, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 1, now), GRANTED);
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        assert_eq!(decks.master, Some((3, 12)));
+        decks.decks.get_mut(&3).unwrap().flags = 0;
+        assert_eq!(role(&mut decks, 1, now), GRANTED);
+        assert_eq!(decks.master, Some((2, 12)));
+    }
+
+    #[test]
+    fn a_deck_asks_the_lan_master_and_takes_the_role_when_it_is_handed_over() {
+        let now = Instant::now();
+        let sync = PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING;
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, sync));
+        decks.decks.insert(2, deck(now, sync));
+        decks.set_lan(lan_beat(now, 0), now);
+        assert_eq!(role(&mut decks, 1, now), GRANTED);
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+
+        decks.claim_master(2, now);
+        assert_eq!(decks.master, Some((LAN, 2)), "not before the LAN agrees");
+        assert_eq!(recent(decks.lan_claim), Some(2));
+        assert!(decks.take_from_lan(2));
+        assert_eq!(decks.lan_claim, None);
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+        assert_eq!(role(&mut decks, 1, now), GRANTED);
+
+        decks.decks.get_mut(&1).unwrap().flags = 0;
+        assert!(!decks.take_from_lan(1), "a stopped deck cannot lead");
+    }
+
+    #[test]
+    fn a_lone_playing_deck_leads_the_lan_and_can_pass_the_role_there() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, 0));
+        decks.decks.insert(2, deck(now, PLAYING));
+        decks.lead(now);
+        assert_eq!(decks.master, Some((2, 12)));
+        decks.yield_master(2, now);
+        assert_eq!(decks.master, Some((2, 12)), "until a LAN player takes it");
+        assert_eq!(recent(decks.lan_yield), Some(2));
+    }
+
+    #[test]
+    fn a_new_lan_master_starts_a_new_phase_relation() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.set_lan(lan_beat(now, 0), now);
+        let revision = decks.master_revision;
+        decks.set_lan(lan_beat(now, 1), now);
+        assert_eq!(decks.master_revision, revision);
+        let beat = lan_beat(now, 1).map(|beat| LanBeat { player: 3, ..beat });
+        decks.set_lan(beat, now);
+        assert_ne!(decks.master_revision, revision);
     }
 }

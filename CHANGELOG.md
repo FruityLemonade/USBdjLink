@@ -2,6 +2,21 @@
 
 All notable changes to USBdjLink are documented in this file.
 
+## Unreleased
+
+Not tested on real decks or with a real Pro DJ Link player yet.
+
+### Added
+- **Any number of decks in sync:** every deck with sync on follows the master. Before, one deck could follow and the next one showed `PEER SYNC ON`. When the master stops, one playing follower takes over and the others follow it. No new deck firmware should be needed.
+- **Sync with Pro DJ Link players:** with `--lan-deck-address`, the master role passes between the CDJ-850s and the players on the network, with the MASTER button on either side or when the master stops. Each 850 also tells the network which track it has loaded, and the first deck to play becomes master.
+
+### Changed
+- `--lan-deck-address` alone is enough to follow a master on the network; `--lan-serve` is no longer needed for that.
+- An address for `--lan-deck-address` has to be lower than the computer's own. With a higher one the 850 could never get a player number; the bridge now says so.
+
+### Fixed
+- With `--lan-serve` and `--lan-deck-address` together, the bridge could take its own 850 for another player's master.
+
 ## 0.3.0 — 2026-12-30
 
 ### Added
