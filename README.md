@@ -119,7 +119,7 @@ Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows 
 
 ### Beat Sync and Tempo Sync
 
-Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other. It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
+Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other (CDJ-350: hold **BPM LOCK** and tap **TEMPO RANGE**). It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
 
 - **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
 - **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. INFO Page 2 shows `TEMPO SYNC`. To lock the beats again, switch sync off and on.
@@ -134,7 +134,7 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 
 ### Choose the master
 
-Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
 
 - **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
 
