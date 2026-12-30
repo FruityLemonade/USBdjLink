@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to USBdjLink are documented in this file.
+
+## 0.2.0 — 2026-12-30
+
+Tested on real CDJ-850s together with CDJ-850 firmware **1.60** (development) and **1.61** (normal).
+
+### Added
+- **Version reporting:** prints `USBdjLink 0.2.0` at startup and supports `--version`.
+- **Master role claim and handoff:** a playing deck can claim the sync master role or pass it to the other playing deck (`BEAT SELECT + MASTER TEMPO`). The old master is offered the follower role without a jump (older firmware ignores the offer and keeps playing).
+- **Master lamp coordination:** pairs with the firmware update that lights **PC** alongside **USB** on the sync master.
+- **Checks and docs:** added `tools/check_usbb_master.py` and documented quantized late `PLAY` presses (`tools/check_usbb_sync_transport.py`), the `normal`/`development` patcher build names, and USB-link-only phase meter display.
+
+### Fixed
+- **Tempo Sync master handoff:** stopping the master in Tempo Sync now hands over the master role, matching Beat Sync.
+- **Sync across track loads:** a follower waiting at its cue now receives the master's next track instead of staying stuck on the previous one.

@@ -22,7 +22,7 @@ It has two halves:
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal or development build; both include the link).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
@@ -169,6 +169,7 @@ More detail: [How USBdjLink works](docs/how-it-works.md) · [Wire protocol and f
 
 ## Development
 
+- [Changelog](CHANGELOG.md)
 - [Running against the emulator](docs/emulator-and-tests.md): every bridge command, how to boot an emulated deck with the link firmware, and the check scripts in `tools/`.
 - [Roadmap](docs/roadmap.md) and the phase checklists in `docs/`.
 - `cargo test --locked` runs the unit tests. CI builds and tests on macOS, Linux and Windows.
