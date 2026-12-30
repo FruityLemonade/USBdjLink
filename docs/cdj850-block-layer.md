@@ -191,6 +191,14 @@ The reply is `UDJP`, the echoed value and index as two big-endian words, the loc
 
 INFO Page 2 stages the normal loaded-track layout to access its bottom matrix pixels. After the standard serializers run, the phase hook replaces the `0x70..0x77` overview frames and the `0x60` red bitmap. SCIF1 adds the normal checksums. The hook passes through other views, including the waveform on INFO Page 1.
 
+### The other deck's waveform (CDJ-350)
+
+Hello byte 7 bit 4 says that the deck takes part; bit 3 of the second byte of the drive list says that the bridge does. The format of the waveform's header is in [`src/wave.rs`](../src/wave.rs).
+
+- Bulk request 5 uploads the deck's waveform: a 512-byte header at offset 0, then the data in order. A new header drops the old waveform.
+- Bulk request 6 fetches the other deck's: the header at offset 0 (zeros when there is none), then the data, with the header's revision in the drive field. Another revision answers with an error, and the deck starts over.
+- Control IN `0xC0/0x5F`, 20 bytes, at every second phase exchange: `wValue:wIndex` is the other deck's place, `moving << 31 | speed << 21 | revision << 17 | frame` (speed 512 = 1.0x, frame 1/75 s, `0x1FFFF` = none). The reply is `UDJV`, the request's word, this deck's frame, `moving << 15 | speed` and its track number as halfwords, and the age of all that in milliseconds.
+
 ### Tempo Sync
 
 Hello byte 7 bit 1 adds a 20-byte form of the same exchange. The low 14 bits of `wIndex` carry the peer's effective BPM × 25, with zero meaning unavailable. Bit 15 grants the receiver the follower role and bit 14 means another deck has the grant. The 16-byte reply prefix is unchanged, followed by two big-endian words for local flags (bit 0 requests the follower role) and local effective BPM × 100. The bridge grants one request at a time and releases the grant when the deck cancels, detaches, or stops renewing its request.

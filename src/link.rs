@@ -28,6 +28,7 @@ use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
 use crate::usbb::{listen, Relay};
 use crate::vfat::{self, VirtualFat};
+use crate::wave;
 
 const SECTOR: u64 = 512;
 const REQUEST_MAGIC: u32 = 0x2560_9513;
@@ -37,6 +38,9 @@ const CMD_WRITE: u16 = 1;
 const CMD_LIST: u16 = 2;
 const CMD_METADATA: u16 = 3;
 const CMD_EJECT: u16 = 4;
+/// Upload this deck's waveform, fetch the other deck's (see `wave`).
+const CMD_WAVE_PUT: u16 = 5;
+const CMD_WAVE_GET: u16 = 6;
 /// A CMD_EJECT request's offset: ask first, while the deck still has the
 /// drive mounted, then eject. The deck repeats EJECT_NOW until it is done.
 const EJECT_ASK: u64 = 0;
@@ -50,6 +54,7 @@ const PHASE_CAPABILITY: u8 = 1;
 pub(crate) const TEMPO_SYNC_CAPABILITY: u8 = 2;
 pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
 pub(crate) const PERSIST_CAPABILITY: u8 = 8;
+const WAVE_CAPABILITY: u8 = 16;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
@@ -60,6 +65,7 @@ const COMPUTER_DRIVE: u8 = 1;
 const LIVE_LIST: u16 = 1;
 const SHARED_METADATA: u8 = 2;
 const CAN_EJECT: u8 = 4;
+const PEER_WAVEFORM: u8 = 8;
 const MAX_TRANSFER: u32 = u16::MAX as u32 * SECTOR as u32;
 const EIO: u32 = 5;
 /// Longest pause inside a write's data before the request is asked for again.
@@ -822,6 +828,7 @@ impl Drives {
 fn catalogue(drives: &Drives, extended: bool) -> [u8; LIST_BYTES] {
     let mut list = [0; LIST_BYTES];
     list[1] = SHARED_METADATA
+        | PEER_WAVEFORM
         | if drives.live { LIVE_LIST as u8 } else { 0 }
         | if drives.ejector.is_some() { CAN_EJECT } else { 0 };
     let visible = drives
@@ -889,6 +896,10 @@ pub(crate) trait Transport {
     fn phase_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
         self.control_in(setup, Instant::now() + Duration::from_millis(30))
     }
+    /// One exchange of the decks' places in their tracks.
+    fn wave_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_in(setup, Instant::now() + Duration::from_millis(30))
+    }
     /// After the hello: take bulk IN packets from now on.
     fn start(&self, endpoints: &Endpoints) -> io::Result<()>;
     /// The next bulk IN packet.
@@ -910,7 +921,9 @@ impl Transport for Relay<'_> {
 
     fn control_in(&self, setup: [u8; 8], deadline: Instant) -> io::Result<Vec<u8>> {
         self.control_matching(setup, &[], deadline, |data| {
-            !phase::is_reply(data) && (setup[1] != HELLO[1] || !data.starts_with(b"UDJS"))
+            !phase::is_reply(data)
+                && !wave::is_reply(data)
+                && (setup[1] != HELLO[1] || !data.starts_with(b"UDJS"))
         })
     }
 
@@ -922,6 +935,15 @@ impl Transport for Relay<'_> {
             &[],
             Instant::now() + Duration::from_millis(100),
             |data| phase::matches_reply(setup, data),
+        )
+    }
+
+    fn wave_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_matching(
+            setup,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            |data| wave::matches_reply(setup, data),
         )
     }
 
@@ -1050,6 +1072,7 @@ fn serve_request(
     ep: &Endpoints,
     version: u8,
     drives: &Mutex<Drives>,
+    waves: &wave::Session<'_>,
     request: Request,
     player: &mut Player<'_>,
 ) -> io::Result<()> {
@@ -1062,7 +1085,7 @@ fn serve_request(
     let stats = &mut player.stats;
     let name = player.name;
     let mut write_data = Vec::new();
-    if request.kind == CMD_WRITE || request.kind == CMD_METADATA {
+    if matches!(request.kind, CMD_WRITE | CMD_METADATA | CMD_WAVE_PUT) {
         // Consume the payload even for invalid writes. The shared catalogue is
         // only consulted once all packets arrive, so ejections can proceed.
         write_data.reserve_exact(request.length as usize);
@@ -1092,6 +1115,16 @@ fn serve_request(
             }
             write_data.extend_from_slice(&packet);
         }
+    }
+    if request.kind == CMD_WAVE_PUT {
+        let error = if waves.put(request.offset, &write_data) { 0 } else { EIO };
+        return reply(relay, ep, request.handle, error, &[]);
+    }
+    if request.kind == CMD_WAVE_GET {
+        return match waves.get(request.drive, request.offset, request.length as usize) {
+            Some(data) => reply(relay, ep, request.handle, 0, &data),
+            None => reply(relay, ep, request.handle, EIO, &[]),
+        };
     }
     let drive = match (version, request.drive) {
         (1, 0) => 1,
@@ -1495,6 +1528,7 @@ fn serve_player(
     let name = player.name;
     let session_id = u32::from_le_bytes(player.hello_setup[2..6].try_into().unwrap());
     let mut phase = phase::Session::new(peers, session_id);
+    let mut waves = wave::Session::new(peers, phase.id());
     let mut stalled_hello = false;
     let mut resuming_write = false;
     let reads_at_attach = player.stats.reads;
@@ -1567,7 +1601,7 @@ fn serve_player(
                 Ok(packet) => match parse_request(&packet) {
                     Ok(request) => {
                         resuming_write = false;
-                        serve_request(relay, &ep, version, drives, request, player)
+                        serve_request(relay, &ep, version, drives, &waves, request, player)
                     }
                     // The hello resets the deck's pipes, but any already sent
                     // write fragments can still arrive before the new header.
@@ -1590,6 +1624,9 @@ fn serve_player(
             if poll_phase && Instant::now() >= next_phase {
                 next_phase = Instant::now() + phase::INTERVAL;
                 phase.poll(relay, caps)?;
+                if caps & WAVE_CAPABILITY != 0 {
+                    waves.poll(relay)?;
+                }
             }
             if Instant::now() >= refresh_at {
                 refresh_at = Instant::now() + Duration::from_secs(5);
@@ -1804,7 +1841,7 @@ mod tests {
             .send(VolumeChange::Mounted("disk5s1".into(), export("Second")))
             .unwrap();
         drives.refresh();
-        assert_eq!(&catalogue(&drives, false)[..4], &[2, 3, 0, 0]);
+        assert_eq!(&catalogue(&drives, false)[..4], &[2, 11, 0, 0]);
         let list = catalogue(&drives, true);
         assert_eq!(list[0], 3);
         let second = 4 + 2 * DRIVE_BYTES;

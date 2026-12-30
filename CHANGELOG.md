@@ -6,6 +6,7 @@ All notable changes to USBdjLink are documented in this file.
 
 ### Added
 - **CDJ-350:** the bridge accepts the CDJ-350 (USB product `0x0156`) and names the player's model. It needs CDJ-350 firmware Experimental 1.25 or later. Sync is **BPM LOCK** + **TEMPO RANGE**, the master is **BPM LOCK** + **MASTER TEMPO**, and holding **USB STOP** ejects a stick, as on the CDJ-850. Checked with two emulated CDJ-350s, not on a real one yet.
+- **CDJ-350, stacked waveforms:** the bridge passes each deck's waveform and place in the track to the other deck, for the CDJ-350's stacked phase meter. CDJ-850s don't use it.
 
 ## 0.2.0 — 2026-12-30
 
