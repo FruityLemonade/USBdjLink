@@ -90,4 +90,4 @@ In the description, say:
 
 GitHub builds and tests code changes on macOS, Linux and Windows. The owner merges, sets the version number and publishes the release.
 
-By contributing, you agree that your work is released under GPL-2.0-or-later, like the rest of the bridge. A bridge built with LAN support is distributed under GPL-3.0, because of the library it uses ([details](README.md#licence)).
+By contributing, you agree that your work is released under [GPL-2.0-or-later](LICENSE), like the rest of the bridge. A bridge built with LAN support is distributed under GPL-3.0, because of the library it uses ([details](README.md#licence)).
