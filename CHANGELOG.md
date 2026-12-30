@@ -2,6 +2,11 @@
 
 All notable changes to USBdjLink are documented in this file.
 
+## Unreleased
+
+### Added
+- **CDJ-350:** the bridge accepts the CDJ-350 (USB product `0x0156`) and names the player's model. It needs CDJ-350 firmware Experimental 1.25 or later. Checked with two emulated CDJ-350s, not on a real one yet.
+
 ## 0.2.0 — 2026-12-30
 
 Tested on real CDJ-850s together with CDJ-850 firmware **1.60** (development) and **1.61** (normal).

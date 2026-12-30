@@ -18,11 +18,11 @@ It has two halves:
 | **The `usbb_link` firmware mod** for the CDJ-850 | [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods), and in both builds of the [CDJ-850 firmware patcher](https://fruitylemonade.github.io/cdj-850-mods/) |
 
 > [!WARNING]
-> USBdjLink has been tested with real CDJ-850s, from macOS and from Linux on a Raspberry Pi 4. The Windows build has not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you.
+> USBdjLink has been tested with real CDJ-850s, from macOS and from Linux on a Raspberry Pi 4. The Windows build has not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you. The CDJ-350 link has only run in the emulator.
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link). A CDJ-350 works too, in the emulator so far, with the Experimental build 1.25 or later from the [CDJ-350 patcher](https://fruitylemonade.github.io/cdj-350-mods/).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
