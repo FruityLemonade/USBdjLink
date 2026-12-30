@@ -115,6 +115,8 @@ struct Decks {
     lan_claim: Option<(u32, Instant)>,
     /// The master, asking to pass its role on when no other 850 can take it.
     lan_yield: Option<(u32, Instant)>,
+    /// The key of each deck's loaded track, with that track's number.
+    keys: BTreeMap<u32, (u16, u8)>,
 }
 
 impl Decks {
@@ -310,6 +312,17 @@ impl Decks {
     fn forget(&mut self, id: u32) {
         self.decks.remove(&id);
         self.followers.remove(&id);
+        self.keys.remove(&id);
+    }
+
+    /// The key of the master's track. None without a master or if unknown, as
+    /// for a master on the LAN.
+    fn master_key(&self) -> Option<u8> {
+        self.master.and_then(|(master, track)| {
+            let &(key_track, key) = self.keys.get(&master)?;
+            let playing = self.decks.get(&master)?.playing(track);
+            (playing && key_track == track).then_some(key)
+        })
     }
 }
 
@@ -445,6 +458,20 @@ pub(crate) struct Peers(Mutex<Decks>, crate::wave::Waves);
 impl Peers {
     pub(crate) fn waves(&self) -> &crate::wave::Waves {
         &self.1
+    }
+
+    /// The key the decks mark tracks for, None for no marks.
+    pub(crate) fn master_key(&self) -> Option<u8> {
+        self.0.lock().unwrap().master_key()
+    }
+
+    /// Deck `id` reports the key of its loaded track.
+    pub(crate) fn set_key(&self, id: u32, track: u16, key: Option<u8>) {
+        let mut decks = self.0.lock().unwrap();
+        match key {
+            Some(key) => decks.keys.insert(id, (track, key)),
+            None => decks.keys.remove(&id),
+        };
     }
 
     /// The tempo master, which the other decks compare their waveform with.
@@ -831,6 +858,27 @@ mod tests {
             bpm100: 12800,
             player: 2,
         })
+    }
+
+    #[test]
+    fn the_decks_get_the_key_of_the_masters_playing_track() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        for id in 1..=2 {
+            decks.decks.insert(id, deck(now, PLAYING));
+            decks.keys.insert(id, (12, 14 + 2 * id as u8));
+        }
+        assert_eq!(decks.master_key(), None); // Two decks play, but none is master.
+        decks.set_master(Some((2, 12)));
+        assert_eq!(decks.master_key(), Some(18));
+
+        decks.keys.insert(2, (11, 18)); // The key of its track before.
+        assert_eq!(decks.master_key(), None);
+        decks.keys.insert(2, (12, 18));
+        decks.decks.get_mut(&2).unwrap().flags = 0;
+        assert_eq!(decks.master_key(), None);
+        decks.set_master(Some((LAN, 1)));
+        assert_eq!(decks.master_key(), None);
     }
 
     #[test]

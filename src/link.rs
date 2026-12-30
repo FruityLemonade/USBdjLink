@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::anlz;
 use crate::fat::{self, FileDevice};
 use crate::metadata::{self, Metadata, RECORD_HISTORY, TAG_ADD, TAG_REMOVE};
+use crate::key;
 use crate::pdb::{self, PdbFile};
 use crate::phase::{self, Peers};
 use crate::usb::UsbLink;
@@ -55,6 +56,7 @@ pub(crate) const TEMPO_SYNC_CAPABILITY: u8 = 2;
 pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
 pub(crate) const PERSIST_CAPABILITY: u8 = 8;
 const WAVE_CAPABILITY: u8 = 16;
+const KEY_CAPABILITY: u8 = 32;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;
@@ -906,6 +908,10 @@ pub(crate) trait Transport {
     fn wave_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
         self.control_in(setup, Instant::now() + Duration::from_millis(30))
     }
+    /// One exchange of the decks' keys.
+    fn key_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_in(setup, Instant::now() + Duration::from_millis(30))
+    }
     /// After the hello: take bulk IN packets from now on.
     fn start(&self, endpoints: &Endpoints) -> io::Result<()>;
     /// The next bulk IN packet.
@@ -929,6 +935,7 @@ impl Transport for Relay<'_> {
         self.control_matching(setup, &[], deadline, |data| {
             !phase::is_reply(data)
                 && !wave::is_reply(data)
+                && !key::is_reply(data)
                 && (setup[1] != HELLO[1] || !data.starts_with(b"UDJS"))
         })
     }
@@ -950,6 +957,15 @@ impl Transport for Relay<'_> {
             &[],
             Instant::now() + Duration::from_millis(100),
             |data| wave::matches_reply(setup, data),
+        )
+    }
+
+    fn key_exchange(&self, setup: [u8; 8]) -> io::Result<Vec<u8>> {
+        self.control_matching(
+            setup,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            |data| key::matches_reply(setup, data),
         )
     }
 
@@ -1552,6 +1568,7 @@ fn serve_player(
     let session_id = u32::from_le_bytes(player.hello_setup[2..6].try_into().unwrap());
     let mut phase = phase::Session::new(peers, session_id);
     let mut waves = wave::Session::new(peers, phase.id());
+    let mut keys = key::Session::new(peers, phase.id());
     let mut stalled_hello = false;
     let mut resuming_write = false;
     let reads_at_attach = player.stats.reads;
@@ -1650,6 +1667,9 @@ fn serve_player(
                 phase.poll(relay, caps)?;
                 if caps & WAVE_CAPABILITY != 0 {
                     waves.poll(relay)?;
+                }
+                if caps & KEY_CAPABILITY != 0 {
+                    keys.poll(relay)?;
                 }
             }
             if Instant::now() >= refresh_at {

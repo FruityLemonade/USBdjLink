@@ -198,6 +198,7 @@ Hello byte 7 bit 4 says that the deck takes part; bit 3 of the second byte of th
 - Bulk request 5 uploads the deck's waveform: a 512-byte header at offset 0, then the data in order. A new header drops the old waveform.
 - Bulk request 6 fetches the other deck's: the header at offset 0 (zeros when there is none), then the data, with the header's revision in the drive field. Another revision answers with an error, and the deck starts over.
 - Control IN `0xC0/0x5F`, 20 bytes, at every second phase exchange: `wValue:wIndex` is the other deck's place, `moving << 31 | speed << 21 | revision << 17 | frame` (speed 512 = 1.0x, frame 1/75 s, `0x1FFFF` = none). The reply is `UDJV`, the request's word, this deck's frame, `moving << 15 | speed` and its track number as halfwords, and the age of all that in milliseconds.
+- Control IN `0xC0/0x60`, 16 bytes, about twice a second, for decks that set bit 5 of the hello's capabilities: the low byte of `wValue` is the key of the master deck's track (0 = no key or no master), the high byte a sequence number. The reply is `UDJK`, `wValue` and `wIndex` again, this deck's track number and its key as halfwords, and 4 zero bytes. Both are the key you hear: with MASTER TEMPO off, a deck's tempo moves it. A key is its Camelot number times 2, plus 1 for major: 8A is 16, 12B is 25. The deck marks the tracks in its list that mix with it.
 
 ### Tempo Sync
 

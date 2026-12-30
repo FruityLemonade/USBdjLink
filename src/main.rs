@@ -26,6 +26,7 @@ mod lan {
         Ok(None)
     }
 }
+mod key;
 mod link;
 mod metadata;
 mod nbd;
