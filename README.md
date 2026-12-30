@@ -195,6 +195,6 @@ The firmware side (`usbb_link`, `usbb_ramdisk`, `usbb_sector` and their build no
 
 ## Licence
 
-The bridge is GPL-2.0-or-later. LAN support uses [prolink](https://github.com/usr-ein/prolink), which is GPL-3.0-only, so a bridge built with it (the default) is distributed under GPL-3.0. `cargo build --no-default-features` builds it without LAN support under GPL-2.0-or-later.
+The bridge is [GPL-2.0-or-later](LICENSE). LAN support uses [prolink](https://github.com/usr-ein/prolink), which is GPL-3.0-only, so a bridge built with it (the default) is distributed under GPL-3.0. `cargo build --no-default-features` builds it without LAN support under GPL-2.0-or-later.
 
 USBdjLink is an unofficial project and is not affiliated with Pioneer DJ or AlphaTheta.
