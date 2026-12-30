@@ -8,6 +8,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const CDJ850_ID: [u8; 4] = [0xe4, 0x08, 0x57, 0x01];
+/// What the relay reports for a configured CDJ-850 and CDJ-350.
+const PLAYERS: [&[u8]; 2] = [
+    b"configured vid=08e4 pid=0157 ",
+    b"configured vid=08e4 pid=0156 ",
+];
 const SECTOR_SIZE: u16 = 512;
 const SECTOR_REQUEST: u8 = 0x5a;
 
@@ -103,7 +108,7 @@ impl<'a> Relay<'a> {
         loop {
             let (len, peer) = receive(socket, &mut buf, deadline)?;
             if let [0, status @ ..] = &buf[..len] {
-                if status.starts_with(b"configured vid=08e4 pid=0157 ")
+                if PLAYERS.iter().any(|player| status.starts_with(player))
                     && (!link
                         || status
                             .split(|&b| b == b' ')

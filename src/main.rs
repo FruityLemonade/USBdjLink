@@ -37,6 +37,7 @@ mod usbb;
 mod vfat;
 #[cfg(target_os = "macos")]
 mod volumes;
+mod wave;
 #[cfg(not(target_os = "macos"))]
 #[path = "mounts.rs"]
 mod volumes;

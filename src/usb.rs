@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The link over a real USB cable: the `usbb_link` vendor interface of a CDJ-850
-//! plugged into this computer, through nusb.
+//! or CDJ-350 plugged into this computer, through nusb.
 //!
 //! The deck's audio, MIDI and HID interfaces stay with the system's drivers; only
 //! the vendor interface (5) is claimed. It has no kernel driver on macOS or Linux.
@@ -18,7 +18,8 @@ use nusb::{DeviceId, Endpoint, Interface, MaybeFuture};
 use crate::link::{Endpoints, Transport};
 
 const VENDOR_ID: u16 = 0x08e4;
-const PRODUCT_ID: u16 = 0x0157;
+/// The players with the link, by USB product ID.
+const PLAYERS: [(u16, &str); 2] = [(0x0157, "CDJ-850"), (0x0156, "CDJ-350")];
 const LINK_INTERFACE: u8 = 5;
 /// Bulk IN transfers kept queued, one packet each, as the relay delivers them.
 const IN_FLIGHT: usize = 8;
@@ -26,6 +27,14 @@ const OUT_TIMEOUT: Duration = Duration::from_secs(5);
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the deck may sit on USB unconfigured before the bridge says so.
 const UNCONFIGURED_WARNING: Duration = Duration::from_secs(8);
+
+/// The model name of a player that can run the link.
+fn player_name(vendor_id: u16, product_id: u16) -> Option<&'static str> {
+    PLAYERS
+        .iter()
+        .find(|(id, _)| vendor_id == VENDOR_ID && *id == product_id)
+        .map(|(_, name)| *name)
+}
 
 pub(crate) struct UsbLink {
     interface: Interface,
@@ -35,7 +44,7 @@ pub(crate) struct UsbLink {
 }
 
 fn detached() -> io::Error {
-    io::Error::new(ErrorKind::ConnectionAborted, "CDJ-850 detached")
+    io::Error::new(ErrorKind::ConnectionAborted, "player detached")
 }
 
 fn device_error(error: nusb::Error) -> io::Error {
@@ -68,7 +77,7 @@ fn link_endpoints(device: &nusb::Device) -> io::Result<Endpoints> {
         .ok_or_else(|| {
             io::Error::new(
                 ErrorKind::NotFound,
-                "the CDJ-850 has no active link interface",
+                "the player has no active link interface",
             )
         })?;
     let bulk = |dir: nusb::transfer::Direction| {
@@ -86,7 +95,7 @@ fn link_endpoints(device: &nusb::Device) -> io::Result<Endpoints> {
         (Some(bulk_in), Some(bulk_out)) => Ok(Endpoints { bulk_in, bulk_out }),
         _ => Err(io::Error::new(
             ErrorKind::InvalidData,
-            "the CDJ-850's link interface lacks a bulk endpoint",
+            "the player's link interface lacks a bulk endpoint",
         )),
     }
 }
@@ -126,7 +135,7 @@ impl UsbLink {
         })
     }
 
-    /// Keep discovering CDJ-850s while each claimed interface runs independently.
+    /// Keep discovering players while each claimed interface runs independently.
     pub(crate) fn serve_all(
         mut on_poll: impl FnMut(),
         serve: impl Fn(&Self, &str) -> io::Result<()> + Send + Sync + 'static,
@@ -135,14 +144,14 @@ impl UsbLink {
         let mut players: HashMap<DeviceId, JoinHandle<()>> = HashMap::new();
         let mut open_failures = HashMap::new();
         let mut listing_failed = false;
-        println!("Watching for CDJ-850 USB links (press USB+PC on each deck)");
+        println!("Watching for CDJ-850 and CDJ-350 USB links (press USB+PC on each deck)");
         loop {
             on_poll();
             players.retain(|_, player| !player.is_finished());
             let devices = match nusb::list_devices().wait() {
                 Ok(devices) => {
                     listing_failed = false;
-                    devices.filter(|d| d.vendor_id() == VENDOR_ID && d.product_id() == PRODUCT_ID)
+                    devices.filter(|d| player_name(d.vendor_id(), d.product_id()).is_some())
                 }
                 Err(error) => {
                     if !listing_failed {
@@ -161,7 +170,8 @@ impl UsbLink {
                 if players.contains_key(&id) {
                     continue;
                 }
-                let name = format!("CDJ-850 USB {}:{}", info.bus_id(), info.device_address());
+                let model = player_name(info.vendor_id(), info.product_id()).unwrap_or("Player");
+                let name = format!("{model} USB {}:{}", info.bus_id(), info.device_address());
                 let link = match Self::open(&info) {
                     Ok(link) => link,
                     Err(error)
@@ -208,7 +218,7 @@ impl UsbLink {
                         players.insert(id, worker);
                     }
                     Err(error) => {
-                        eprintln!("Cannot start a CDJ-850 link session ({error}). Still trying.")
+                        eprintln!("Cannot start a player's link session ({error}). Still trying.")
                     }
                 }
             }
@@ -265,7 +275,7 @@ impl Transport for UsbLink {
                 TransferError::Disconnected => detached(),
                 // A stall: the deck is not ready for the link yet.
                 TransferError::Stall => io::Error::other(format!(
-                    "CDJ-850 USB control request 0x{kind:02x}/0x{request:02x} stalled"
+                    "USB control request 0x{kind:02x}/0x{request:02x} stalled"
                 )),
                 error => io::Error::new(ErrorKind::TimedOut, error),
             })
@@ -336,5 +346,18 @@ impl Transport for UsbLink {
             ),
             error => bulk_error(error),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::player_name;
+
+    #[test]
+    fn both_players_are_recognised_by_product_id() {
+        assert_eq!(player_name(0x08e4, 0x0157), Some("CDJ-850"));
+        assert_eq!(player_name(0x08e4, 0x0156), Some("CDJ-350"));
+        assert_eq!(player_name(0x08e4, 0x0155), None);
+        assert_eq!(player_name(0x1234, 0x0156), None);
     }
 }

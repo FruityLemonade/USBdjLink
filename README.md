@@ -18,11 +18,11 @@ It has two halves:
 | **The `usbb_link` firmware mod** for the CDJ-850 | [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods), and in both builds of the [CDJ-850 firmware patcher](https://fruitylemonade.github.io/cdj-850-mods/) |
 
 > [!WARNING]
-> USBdjLink has been tested with real CDJ-850s, from macOS and from Linux on a Raspberry Pi 4. The Windows build has not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you.
+> USBdjLink has been tested with real CDJ-850s, from macOS and from Linux on a Raspberry Pi 4. The Windows build has not been run against a deck yet, and LAN player support has only been tried against a simulated player. Keep a normal USB stick with you. The CDJ-350 link has only run in the emulator.
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link). A CDJ-350 works too, in the emulator so far, with the Experimental build 1.25 or later from the [CDJ-350 patcher](https://fruitylemonade.github.io/cdj-350-mods/).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
@@ -61,7 +61,7 @@ Plug a stick with your rekordbox export into the computer and run:
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-It prints its version first, for example `USBdjLink 0.2.0`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
+It prints its version first, for example `USBdjLink 0.3.0`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
 
 ```sh
 ./target/release/cdj850-bridge link-usb /path/to/export-folder
@@ -119,7 +119,7 @@ Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows 
 
 ### Beat Sync and Tempo Sync
 
-Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other. It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
+Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other (CDJ-350: hold **BPM LOCK** and tap **TEMPO RANGE**). It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
 
 - **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
 - **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. INFO Page 2 shows `TEMPO SYNC`. To lock the beats again, switch sync off and on.
@@ -134,7 +134,7 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 
 ### Choose the master
 
-Hold **BEAT SELECT** and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
+Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to the other playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older or that a player on the LAN is the master.
 
 - **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed. If sync is on for the old master, it follows with its next track.
 

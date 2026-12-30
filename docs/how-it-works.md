@@ -18,7 +18,7 @@ A stock CDJ-850 can read a USB stick from its top USB-A port, and it can act as 
 ```
 
 1. **The firmware mod.** The `usbb_link` mod in [cdj-850-mods](https://github.com/FruityLemonade/cdj-850-mods/tree/main/mods/usbb_link) switches the shared USB controller to the rear port when you press **USB+PC**, without entering stock PC mode, so playback keeps working. It adds a vendor interface (number 5) with one bulk OUT endpoint (`0x04`) and one bulk IN endpoint (`0x85`) next to the deck's stock MIDI and HID interfaces.
-2. **Hello.** The bridge finds the deck (USB ID `08e4:0157`) and sends a vendor control request on endpoint 0. The deck answers with `UDJL`, its protocol version and the bulk endpoint addresses.
+2. **Hello.** The bridge finds the deck (USB ID `08e4:0157`, or `08e4:0156` for the CDJ-350) and sends a vendor control request on endpoint 0. The deck answers with `UDJL`, its protocol version and the bulk endpoint addresses.
 3. **Drive list.** The deck asks the bridge which exports it has and shows them in its own selector screen. The bridge can keep this list live, so sticks plugged into or pulled out of the computer show up or disappear.
 4. **Block requests.** When you pick an export, the mod's block driver mounts it as drive `C` by replaying the deck's own USB mass-storage attach sequence. From then on the stock FAT driver and rekordbox browser run unchanged. Every sector they read becomes an [NBD](https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md)-style request on bulk IN; the bridge answers on bulk OUT with the data.
 5. **Back out.** **BACK** at the export's top menu unmounts it and returns to the selector. **USB** alone, or **USB+PC** again, hands the controller back to the top USB-A port.

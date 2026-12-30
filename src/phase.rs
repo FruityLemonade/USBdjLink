@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use crate::link::Transport;
+use crate::wave::Master;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::sync::Mutex;
@@ -368,7 +369,22 @@ impl Decks {
 }
 
 #[derive(Default)]
-pub(crate) struct Peers(Mutex<Decks>);
+pub(crate) struct Peers(Mutex<Decks>, crate::wave::Waves);
+
+impl Peers {
+    pub(crate) fn waves(&self) -> &crate::wave::Waves {
+        &self.1
+    }
+
+    /// The tempo master, which the other decks compare their waveform with.
+    pub(crate) fn master(&self) -> Master {
+        match self.0.lock().unwrap().master {
+            None => Master::None,
+            Some((LAN, _)) => Master::Lan,
+            Some((id, _)) => Master::Deck(id),
+        }
+    }
+}
 
 #[cfg_attr(not(feature = "lan"), allow(dead_code))]
 impl Peers {
@@ -395,6 +411,10 @@ impl<'a> Session<'a> {
         // The hello's random id must not be the LAN master's.
         let id = if id == LAN { id ^ 1 } else { id };
         Self { peers, id, tag: 0 }
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.id
     }
 
     fn clear(&self) {
