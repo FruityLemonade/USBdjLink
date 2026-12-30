@@ -177,6 +177,7 @@ More detail: [How USBdjLink works](docs/how-it-works.md) · [Wire protocol and f
 
 ## Development
 
+- [Contributing](CONTRIBUTING.md): where things go and what a pull request needs.
 - [Changelog](CHANGELOG.md)
 - [Running against the emulator](docs/emulator-and-tests.md): every bridge command, how to boot an emulated deck with the link firmware, and the check scripts in `tools/`.
 - [Roadmap](docs/roadmap.md) and the phase checklists in `docs/`.
