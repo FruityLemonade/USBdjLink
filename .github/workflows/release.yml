@@ -1,0 +1,275 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach assets to, e.g. v0.2.0'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            features: ''
+            ext: ''
+            archive: tar.gz
+            include_linux_tools: true
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            features: ''
+            ext: ''
+            archive: tar.gz
+            include_linux_tools: true
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            features: ''
+            ext: ''
+            archive: tar.gz
+            include_linux_tools: false
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            features: ''
+            ext: ''
+            archive: tar.gz
+            include_linux_tools: false
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: '--no-default-features'
+            ext: '.exe'
+            archive: zip
+            include_linux_tools: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install musl-tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.features }}
+
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="./target/${MATRIX_TARGET}/release/cdj850-bridge"
+          "$BIN" --version
+          LDD_OUT="$(ldd "$BIN" 2>&1 || true)"
+          echo "$LDD_OUT"
+          if ! grep -Eq 'not a dynamic executable|statically linked' <<< "$LDD_OUT"; then
+            echo "ERROR: $BIN is not statically linked" >&2
+            exit 1
+          fi
+
+      - name: Smoke test (macOS aarch64)
+        if: matrix.name == 'macos-aarch64'
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          "./target/${MATRIX_TARGET}/release/cdj850-bridge" --version
+
+      - name: Smoke test (macOS x86_64)
+        if: matrix.name == 'macos-x86_64'
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          file "./target/${MATRIX_TARGET}/release/cdj850-bridge"
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ".\target\$env:MATRIX_TARGET\release\cdj850-bridge.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package (Unix)
+        id: package-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_EXT: ${{ matrix.ext }}
+          INCLUDE_LINUX_TOOLS: ${{ matrix.include_linux_tools }}
+        run: |
+          set -euo pipefail
+          STAGE="cdj850-bridge-${TAG}-${MATRIX_NAME}"
+          rm -rf "$STAGE" "${STAGE}.tar.gz"
+          mkdir -p "$STAGE"
+          cp "target/${MATRIX_TARGET}/release/cdj850-bridge${MATRIX_EXT}" "$STAGE/"
+          chmod +x "$STAGE/cdj850-bridge${MATRIX_EXT}"
+          cp README.md "$STAGE/"
+          if [ "$INCLUDE_LINUX_TOOLS" = "true" ]; then
+            mkdir -p "$STAGE/tools/linux"
+            cp tools/linux/70-cdj850-bridge.rules \
+               tools/linux/50-cdj850-bridge-unmount.rules \
+               tools/linux/50-cdj850-bridge-unmount.pkla \
+               "$STAGE/tools/linux/"
+          fi
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          echo "archive=${STAGE}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Package (Windows)
+        id: package-win
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_EXT: ${{ matrix.ext }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "cdj850-bridge-$env:TAG-$env:MATRIX_NAME"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path "$stage.zip") { Remove-Item -Force "$stage.zip" }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "target\$env:MATRIX_TARGET\release\cdj850-bridge$env:MATRIX_EXT" "$stage\"
+          Copy-Item "README.md" "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          "archive=$stage.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: ${{ steps.package-unix.outputs.archive || steps.package-win.outputs.archive }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "cdj850-bridge-${TAG}-linux-x86_64.tar.gz"
+            "cdj850-bridge-${TAG}-linux-aarch64.tar.gz"
+            "cdj850-bridge-${TAG}-macos-aarch64.tar.gz"
+            "cdj850-bridge-${TAG}-macos-x86_64.tar.gz"
+            "cdj850-bridge-${TAG}-windows-x86_64.zip"
+          )
+          for f in "${expected[@]}"; do
+            test -f "dist/${f}" || { echo "Missing archive: dist/${f}" >&2; exit 1; }
+          done
+          (cd dist && sha256sum "${expected[@]}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Build release notes
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          version = tag[1:] if tag.startswith("v") else tag
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          section = ""
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              lines = text.splitlines()
+              pattern = re.compile(rf"^##\s+{re.escape(version)}(?:\s|$|—|-)")
+              collecting = False
+              collected = []
+              for line in lines:
+                  if collecting:
+                      if line.startswith("## "):
+                          break
+                      collected.append(line)
+                  elif pattern.match(line):
+                      collecting = True
+              section = "\n".join(collected).strip()
+
+          if not section:
+              section = f"USBdjLink {version}"
+
+          downloads = (
+              "### Downloads\n\n"
+              "- **Linux (`x86_64`, `aarch64` for Raspberry Pi / ARM64):** statically linked musl builds bundling `tools/linux/` udev and polkit rules.\n"
+              "- **macOS (`aarch64`, `x86_64`):** Apple Silicon (`aarch64`) and Intel (`x86_64`) builds.\n"
+              "- **Windows (`x86_64`):** built with `--no-default-features` (no `--lan`).\n"
+              "- **`SHA256SUMS.txt`:** SHA-256 checksums for all archives.\n"
+          )
+
+          pathlib.Path("notes.md").write_text(f"{section}\n\n{downloads}", encoding="utf-8")
+          PY
+          cat notes.md
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/cdj850-bridge-* dist/SHA256SUMS.txt --clobber -R "$REPO"
+          else
+            gh release create "$TAG" dist/cdj850-bridge-* dist/SHA256SUMS.txt \
+              -R "$REPO" \
+              --title "USBdjLink ${VERSION}" \
+              --notes-file notes.md
+          fi

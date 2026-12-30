@@ -33,9 +33,17 @@ It has two halves:
 
 Open the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/), give it the original Pioneer v1.13 `C850MAIN.UPD`, choose the **normal build**, and install the downloaded file from a FAT32 stick (hold **USB SELECT + RELOOP** while powering on). The patcher page has the full steps.
 
-### 2. Build the bridge
+### 2. Download or build the bridge
 
-There are no prebuilt downloads yet. Install Rust from [rustup.rs](https://rustup.rs/), then:
+Download the archive for your platform from [GitHub Releases](https://github.com/FruityLemonade/USBdjLink/releases/latest) and extract it:
+
+- **macOS:** `aarch64` (Apple Silicon) or `x86_64` (Intel)
+- **Linux:** `x86_64` or `aarch64` (Raspberry Pi / ARM64), statically linked and including `tools/linux/`
+- **Windows:** `x86_64` (built without `--lan`)
+
+The extracted folder contains `cdj850-bridge` (`cdj850-bridge.exe` on Windows).
+
+Or build from source (install Rust from [rustup.rs](https://rustup.rs/) first):
 
 ```sh
 git clone https://github.com/FruityLemonade/USBdjLink.git
@@ -43,7 +51,7 @@ cd USBdjLink
 cargo build --locked --release
 ```
 
-The app is now at `target/release/cdj850-bridge` (`cdj850-bridge.exe` on Windows). Linux and Windows need one extra step the first time; see [Linux and Windows](#linux-and-windows).
+A source build puts the binary at `target/release/cdj850-bridge` (`target/release/cdj850-bridge.exe` on Windows); if you downloaded a prebuilt archive, run `./cdj850-bridge` from the extracted folder instead. Linux and Windows need one extra step the first time; see [Linux and Windows](#linux-and-windows).
 
 ### 3. Start it
 
