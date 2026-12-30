@@ -2,16 +2,12 @@
 
 All notable changes to USBdjLink are documented in this file.
 
-## Unreleased
-
-### Added
-- **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks. It needs CDJ-850 firmware development 1.67 or later on both decks, and has only run with emulated decks so far.
-
-## 0.4.0 — 2026-12-30
+## 0.4.1 — 2026-12-30
 
 **The new sync has not run on real hardware yet**, neither on real decks nor with a real Pro DJ Link player. It was checked with emulated CDJ-850s and a simulated network player. Passing the master between two CDJ-850s worked on real decks in 0.2.0, but the code behind it has changed since. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
 
 ### Added
+- **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks. It needs CDJ-850 firmware development 1.67 or later on both decks, and has only run with emulated decks so far.
 - **Any number of decks in sync:** every deck with sync on follows the master. Before, one deck could follow and the next one showed `PEER SYNC ON`. When the master stops, one playing follower takes over and the others follow it. The decks need no new firmware for it.
 - **Sync with Pro DJ Link players:** with `--lan-deck-address`, the master role passes between the CDJ-850s and the players on the network, with the MASTER button on either side or when the master stops. Each 850 also tells the network which track it has loaded, and the first deck to play becomes master.
 
