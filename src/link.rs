@@ -731,6 +731,12 @@ impl Drives {
         }
     }
 
+    /// The key of a drive in the list, by the ID decks use for it.
+    fn key(&self, id: u16) -> Arc<str> {
+        let device = self.volumes.iter().find(|(_, &volume)| volume == id);
+        device.map_or_else(|| drive_key(id).into(), |(device, _)| device.as_str().into())
+    }
+
     fn remove(&mut self, device: &str) {
         if let Some(id) = self.volumes.remove(device) {
             if let Some(export) = self.exports.remove(&id) {
@@ -1029,6 +1035,8 @@ struct Player<'a> {
     overlays: HashMap<u16, Overlay>,
     last_metadata_edit: u32,
     persist_cap: bool,
+    /// The track the deck last said it has loaded.
+    loaded: Option<phase::Loaded>,
     stats: Stats,
     reported: Instant,
 }
@@ -1046,6 +1054,7 @@ impl<'a> Player<'a> {
             overlays: HashMap::new(),
             last_metadata_edit: 0,
             persist_cap: false,
+            loaded: None,
             stats: Stats::default(),
             reported: Instant::now(),
         }
@@ -1158,6 +1167,14 @@ fn serve_request(
         }
         if matches!(request.kind, CMD_READ | CMD_WRITE | CMD_METADATA) {
             drives.uses.insert(name.to_owned(), (drive, Instant::now()));
+        }
+        if request.kind == CMD_METADATA {
+            // The exchange opens with the rekordbox ID of the loaded track.
+            player.loaded = write_data
+                .first_chunk()
+                .map(|id| u32::from_be_bytes(*id))
+                .filter(|id| !matches!(id, 0 | &u32::MAX))
+                .map(|id| phase::Loaded { drive: drives.key(drive), id });
         }
         // Release the catalogue before reading the backing or talking to USB.
         drives.exports.get(&drive).cloned()
@@ -1300,6 +1317,12 @@ fn open_exports(paths: &[(&Path, Option<&str>)], live: bool) -> io::Result<Vec<E
         .collect()
 }
 
+/// The key of a drive that is there from the start, by its place in the list.
+/// Drives that come and go have the device name they arrive with.
+fn drive_key(id: u16) -> String {
+    format!("drive {id}")
+}
+
 /// Merge the sources of drives that come and go: computer sticks and LAN players.
 /// With `--lan-serve`, the drives that have a folder behind them, `exports` and
 /// sticks alike, are also offered to the LAN players.
@@ -1322,7 +1345,7 @@ fn volume_changes(
     if let Some(offers) = &offers {
         for (index, export) in exports.iter().enumerate() {
             if let Some(root) = &export.root {
-                offers.mount(format!("drive {}", index + 1), &export.name, root);
+                offers.mount(drive_key(index as u16 + 1), &export.name, root);
             }
         }
     }
@@ -1623,6 +1646,7 @@ fn serve_player(
             }
             if poll_phase && Instant::now() >= next_phase {
                 next_phase = Instant::now() + phase::INTERVAL;
+                phase.set_loaded(player.loaded.as_ref());
                 phase.poll(relay, caps)?;
                 if caps & WAVE_CAPABILITY != 0 {
                     waves.poll(relay)?;

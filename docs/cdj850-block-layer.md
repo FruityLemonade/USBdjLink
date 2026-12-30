@@ -201,7 +201,7 @@ Hello byte 7 bit 4 says that the deck takes part; bit 3 of the second byte of th
 
 ### Tempo Sync
 
-Hello byte 7 bit 1 adds a 20-byte form of the same exchange. The low 14 bits of `wIndex` carry the peer's effective BPM × 25, with zero meaning unavailable. Bit 15 grants the receiver the follower role and bit 14 means another deck has the grant. The 16-byte reply prefix is unchanged, followed by two big-endian words for local flags (bit 0 requests the follower role) and local effective BPM × 100. The bridge grants one request at a time and releases the grant when the deck cancels, detaches, or stops renewing its request.
+Hello byte 7 bit 1 adds a 20-byte form of the same exchange. The low 14 bits of `wIndex` carry the peer's effective BPM × 25, with zero meaning unavailable. Bit 15 grants the receiver the follower role and bit 14 means another deck has the grant. The 16-byte reply prefix is unchanged, followed by two big-endian words for local flags (bit 0 requests the follower role) and local effective BPM × 100. With the 24-byte exchange the bridge grants every request, and all followers get the master's timing. Decks that know only this 20-byte form report no transport state, so among those it grants one request at a time. It releases a grant when the deck cancels, detaches, or stops renewing its request. Bit 14 is set only for a deck that could not be granted.
 
 The CDJ derives the pitch from the reference BPM and its unpitched grid BPM and checks the selected tempo range. It supplies the pitch to the stock speed calculation through command 9 at pool `0x0C0E4CF4`. Turning sync off or losing the reference holds the last pitch until the local fader crosses it. Pending and active sync state live in RAM.
 
