@@ -19,7 +19,8 @@ All notable changes to USBdjLink are documented in this file.
 - An address for `--lan-deck-address` has to be lower than the computer's own. With a higher one the 850 could never get a player number; the bridge now says so.
 
 ### Fixed
-- **Tracks that would not load from large drives:** drives served from their files, which on Linux and Windows is every drive, looked completely full to the deck when they held more than about 2 GB. A deck that wanted to store something then searched the whole drive for room, and nothing else loaded meanwhile. This is the likely cause of `E-8305` on tracks that play from the drive directly.
+- **`E-8306` on tracks with a dash or an accent in the file name:** Linux, on a Raspberry Pi above all, mounts FAT sticks so that it lists characters such as `–`, `é` or `ø` as `?`. The bridge passed that name on, and the deck did not find the track, although it played from the stick directly. The bridge now takes the real names from the stick's `export.pdb`. Two files in one folder whose names differ only in such characters can't be told apart; the bridge says so, and mounting the stick with the option `utf8` helps.
+- **Large drives:** drives served from their files, which on Linux and Windows is every drive, looked completely full to the deck when they held more than about 2 GB. A deck that wanted to store something then searched the whole drive for room, and nothing else loaded meanwhile.
 - A file that cannot be read for a moment is opened again and read up to twice more before the deck gets an error, and the bridge prints which file it was.
 - **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now uses the shared one. It needs CDJ-850 firmware development 1.79 or normal 1.78, or later.
 - With `--lan-serve` and `--lan-deck-address` together, the bridge could take its own 850 for another player's master.
