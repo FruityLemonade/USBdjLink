@@ -126,7 +126,7 @@ Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other 
 - **The tempo fader** has no effect while sync is on. When sync ends, the deck holds the speed (`MATCH FADER`) until you move the fader across it.
 - **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. If the track has no beat grid or is outside the tempo range, the deck says so, and the track after it can sync again. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
 
-Pick a tempo range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
+With CDJ-850 firmware development 1.83 or normal 1.82, or later, switching sync on also picks the smallest tempo range that reaches the master. With older firmware, and on the CDJ-350, pick a range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
 
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
