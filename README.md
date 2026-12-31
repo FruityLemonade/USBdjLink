@@ -61,7 +61,7 @@ Plug a stick with your rekordbox export into the computer and run:
 sudo ./target/release/cdj850-bridge link-usb
 ```
 
-It prints its version first, for example `USBdjLink 0.4.0`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
+It prints its version first, for example `USBdjLink 0.4.1`; `cdj850-bridge --version` shows it too. You can start with no sticks plugged in; the bridge picks them up as you insert them. `sudo` is only needed on macOS, to read FAT sticks directly. To serve a folder or image instead of a stick, name it:
 
 ```sh
 ./target/release/cdj850-bridge link-usb /path/to/export-folder
@@ -126,7 +126,7 @@ Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other 
 - **The tempo fader** has no effect while sync is on. When sync ends, the deck holds the speed (`MATCH FADER`) until you move the fader across it.
 - **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. If the track has no beat grid or is outside the tempo range, the deck says so, and the track after it can sync again. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
 
-Pick a tempo range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
+With CDJ-850 firmware development 1.83 or normal 1.82, or later, switching sync on also picks the smallest tempo range that reaches the master. With older firmware, and on the CDJ-350, pick a range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
 
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
@@ -137,6 +137,7 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to another playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older, or that a player on the LAN is the master and did not hand the role over.
 
 - **More than two decks**: every deck with sync on follows the master. This has not been tested with three real decks yet.
+- **First deck to play**: while no deck is master, the first one that plays a track with a beat grid takes the role.
 - **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed, and any other followers follow it. If sync is on for the old master, it follows with its next track.
 
 ### Sync with LAN players
@@ -171,6 +172,7 @@ The same build and commands work. One setup step differs from macOS:
 - **Linux**: install the udev rule [tools/linux/70-cdj850-bridge.rules](tools/linux/70-cdj850-bridge.rules) (for example into `/etc/udev/rules.d/`) and replug the deck, so the bridge can use it without root. The deck's audio and MIDI interfaces keep working. The same steps apply on a Raspberry Pi; the bridge has been tested on a Raspberry Pi 4. To [eject sticks with **USB STOP**](#eject-a-stick), the bridge must be allowed to unmount them: it runs `umount`, then `udisksctl unmount`. Both work as root. If the bridge runs as another user and root mounts the sticks, for example from a udev rule, polkit refuses this until you allow it:
   1. Install the rule file for your polkit version (`pkaction --version`), after changing `pi` in it to the bridge's user: [50-cdj850-bridge-unmount.pkla](tools/linux/50-cdj850-bridge-unmount.pkla) for 0.105 (Debian 11), or [50-cdj850-bridge-unmount.rules](tools/linux/50-cdj850-bridge-unmount.rules) for 0.106 and later (Debian 12). Each says where it goes. It lets that user unmount any drive through udisks, not only USB sticks.
   2. To check it, stop the bridge and run `udisksctl unmount --no-user-interaction -b /dev/sda1` as that user, with your stick's partition. It should print `Unmounted`.
+- **Linux, if you mount sticks yourself or automatically**: add the mount option `utf8` for FAT sticks. Without it, a Raspberry Pi lists characters such as `–` or `é` in file names as `?`. The bridge then takes the names from `export.pdb`, but it can't tell two apart that differ only in such characters.
 - **Linux, if you mount sticks automatically**: turn off automatic repair. `systemd-mount` checks a stick each time it mounts it, and on FAT32 that can write repairs without asking. The repair tool renames files and folders to `FSCK0000.000`, and rekordbox and the decks then no longer find those tracks. Add `--fsck=no` to the `systemd-mount` command, or end the stick's `/etc/fstab` line with `0`.
 - **Windows**: the deck's interface 5 needs the WinUSB driver. In [Zadig](https://zadig.akeo.ie/), choose **Options > List All Devices**, select the CDJ-850's interface 5 and install WinUSB. Do this once per deck and USB port, and leave the other interfaces alone. Allow the bridge through the firewall if you use `--lan`.
 

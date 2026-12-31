@@ -39,7 +39,7 @@ The deck only ever sees a FAT volume. The bridge builds one from whatever source
 The deck writes small files of its own while it uses a stick. The bridge keeps those writes in a separate in-memory overlay for each deck, so decks never corrupt the source or each other. There are two exceptions, both written by the bridge itself, never by a deck's raw FAT write:
 
 - **Memory cues and loops.** When a deck saves or deletes one, the bridge rewrites the memory-cue section of that track's `PIONEER/USBANLZ/.../ANLZ0000.DAT` in the same form a CDJ-850 writes on USB-A. Hot cues and every other section stay byte for byte. On a stick it checks the disk's identity before each write.
-- **History.** The bridge keeps one History for the whole set, in play order across all decks, and appends it to `export.pdb` as a `HISTORY nnn` playlist, so rekordbox can import it. It reserves the pages it needs when it opens the export, so the file never grows while a deck has it mounted.
+- **History.** The bridge keeps one History for the whole set, in play order across all decks, and appends it to `export.pdb` as a `HISTORY nnn` playlist, so rekordbox can import it. It reserves the pages it needs when it opens the export, so the file never grows while a deck has it mounted. Each deck adds its own plays to the same playlist in its view of the drive.
 
 On a read-only source both stay in bridge memory, and the bridge prints a warning.
 

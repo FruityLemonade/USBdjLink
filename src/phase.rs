@@ -15,6 +15,7 @@ const GRANTED: u16 = 0x8000;
 const BUSY: u16 = 0x4000;
 const MASTER: u16 = GRANTED | BUSY;
 const BEAT_CONTROL_BYTES: u8 = 24;
+const NUDGE_CONTROL_BYTES: u8 = 28;
 const REQUESTED: u8 = 1;
 const BEAT_SYNC: u8 = 2;
 const FOLLOWING: u8 = 4;
@@ -23,6 +24,8 @@ const PLAYING: u8 = 8;
 const CLAIM_MASTER: u8 = 16;
 /// The master asks another deck to take over (the same keys on the master).
 const YIELD_MASTER: u8 = 32;
+/// The master nudged its jog rim: followers drop from Beat Sync to Tempo Sync.
+const MASTER_NUDGE: u8 = 64;
 /// How long the old master may take to accept the follower role it is offered.
 const OFFER_LEASE: Duration = Duration::from_secs(1);
 /// The lease starts anew while the new master has no tempo to follow, as during
@@ -30,6 +33,8 @@ const OFFER_LEASE: Duration = Duration::from_secs(1);
 const OFFER_LIMIT: Duration = Duration::from_secs(5);
 /// In a request that offers the follower role: follow in Beat Sync, not Tempo Sync.
 const OFFER_BEAT_SYNC: u16 = 0x8000;
+/// In a 28-byte exchange: the master nudged its jog rim.
+const MASTER_NUDGE_BIT: u16 = 0x4000;
 /// The pseudo-deck that stands for a tempo master on the Pro DJ Link LAN.
 const LAN: u32 = u32::MAX;
 
@@ -115,6 +120,8 @@ struct Decks {
     lan_claim: Option<(u32, Instant)>,
     /// The master, asking to pass its role on when no other 850 can take it.
     lan_yield: Option<(u32, Instant)>,
+    /// The key of each deck's loaded track, with that track's number.
+    keys: BTreeMap<u32, (u16, u8)>,
 }
 
 impl Decks {
@@ -196,6 +203,19 @@ impl Decks {
             .map(|offer| offer.beat_sync)
     }
 
+    /// Whether the current master (another deck) recently reported a jog rim nudge.
+    fn master_nudged(&self, id: u32, now: Instant) -> bool {
+        let Some((master, track)) = self.master else {
+            return false;
+        };
+        master != id
+            && self.decks.get(&master).is_some_and(|deck| {
+                deck.playing(track)
+                    && deck.flags & MASTER_NUDGE != 0
+                    && now.saturating_duration_since(deck.seen) <= MAX_AGE
+            })
+    }
+
     fn update_master(&mut self, now: Instant) {
         let Some((id, track)) = self.master else {
             return;
@@ -237,9 +257,34 @@ impl Decks {
         // Keep the handoff pending while it still requests sync.
     }
 
-    fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
+    /// With no master anywhere, a playing deck leads: the first one to start, as
+    /// on Pioneer's players. Of several found at once (the bridge has just
+    /// started), one that does not ask to follow. A track without a beat grid
+    /// has no tempo to follow, so it does not lead.
+    fn lead(&mut self, now: Instant) {
         self.update_master(now);
-        let beat_control = reply_len == BEAT_CONTROL_BYTES;
+        if self.master.is_none() {
+            let playing = self
+                .decks
+                .iter()
+                .filter_map(|(&id, deck)| {
+                    let track = deck.track.filter(|&track| deck.playing(track))?;
+                    deck.sample.as_ref()?.at(now)?;
+                    Some((deck.requested(now), id, track))
+                })
+                .min()
+                .map(|(_, id, track)| (id, track));
+            self.set_master(playing);
+        }
+    }
+
+    fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
+        let beat_control = reply_len >= BEAT_CONTROL_BYTES;
+        if beat_control {
+            self.lead(now);
+        } else {
+            self.update_master(now);
+        }
         let requested = |id| self.decks.get(&id).is_some_and(|deck| deck.requested(now));
         let wants = requested(id);
         let followers: BTreeSet<u32> = self
@@ -310,6 +355,17 @@ impl Decks {
     fn forget(&mut self, id: u32) {
         self.decks.remove(&id);
         self.followers.remove(&id);
+        self.keys.remove(&id);
+    }
+
+    /// The key of the master's track. None without a master or if unknown, as
+    /// for a master on the LAN.
+    fn master_key(&self) -> Option<u8> {
+        self.master.and_then(|(master, track)| {
+            let &(key_track, key) = self.keys.get(&master)?;
+            let playing = self.decks.get(&master)?.playing(track);
+            (playing && key_track == track).then_some(key)
+        })
     }
 }
 
@@ -380,18 +436,6 @@ impl Decks {
         track.is_some()
     }
 
-    /// Give the LAN a master to follow: with none anywhere, a playing deck leads.
-    fn lead(&mut self, now: Instant) {
-        self.update_master(now);
-        if self.master.is_none() {
-            let playing = self.decks.iter().find_map(|(&id, deck)| {
-                let track = deck.track.filter(|&track| deck.playing(track))?;
-                deck.sample.as_ref()?.at(now)?;
-                Some((id, track))
-            });
-            self.set_master(playing);
-        }
-    }
 }
 
 /// What one 850 is doing, as LAN decks should see it.
@@ -445,6 +489,20 @@ pub(crate) struct Peers(Mutex<Decks>, crate::wave::Waves);
 impl Peers {
     pub(crate) fn waves(&self) -> &crate::wave::Waves {
         &self.1
+    }
+
+    /// The key the decks mark tracks for, None for no marks.
+    pub(crate) fn master_key(&self) -> Option<u8> {
+        self.0.lock().unwrap().master_key()
+    }
+
+    /// Deck `id` reports the key of its loaded track.
+    pub(crate) fn set_key(&self, id: u32, track: u16, key: Option<u8>) {
+        let mut decks = self.0.lock().unwrap();
+        match key {
+            Some(key) => decks.keys.insert(id, (track, key)),
+            None => decks.keys.remove(&id),
+        };
     }
 
     /// The tempo master, which the other decks compare their waveform with.
@@ -563,21 +621,34 @@ impl<'a> Session<'a> {
 
     pub(crate) fn poll(&mut self, transport: &impl Transport, caps: u8) -> io::Result<()> {
         let start = Instant::now();
-        let reply_len = if caps & crate::link::BEAT_CONTROL_CAPABILITY != 0 {
+        let reply_len = if caps & crate::link::NUDGE_CAPABILITY != 0 {
+            NUDGE_CONTROL_BYTES
+        } else if caps & crate::link::BEAT_CONTROL_CAPABILITY != 0 {
             BEAT_CONTROL_BYTES
         } else if caps & crate::link::TEMPO_SYNC_CAPABILITY != 0 {
             20
         } else {
             16
         };
-        let ((phase, index, revision), offered) = {
+        let ((phase, index, revision), offered, nudged) = {
             let mut decks = self.peers.0.lock().unwrap();
             let reference = decks.reference(self.id, start, reply_len);
-            (reference, decks.offered(self.id, start))
+            (
+                reference,
+                decks.offered(self.id, start),
+                decks.master_nudged(self.id, start),
+            )
         };
         self.tag = self.tag.wrapping_add(1);
         // The longer exchange also carries the master revision in bit 12.
-        let tag = if reply_len == BEAT_CONTROL_BYTES {
+        let tag = if reply_len == NUDGE_CONTROL_BYTES {
+            let seq = ((self.tag & 2) << 2) | ((self.tag & 1) << 1);
+            let tag = seq | u16::from(revision) | if nudged { MASTER_NUDGE_BIT >> 12 } else { 0 };
+            match offered {
+                Some(beat_sync) => tag & 7 | if beat_sync { OFFER_BEAT_SYNC >> 12 } else { 0 },
+                None => tag,
+            }
+        } else if reply_len == BEAT_CONTROL_BYTES {
             let tag = (self.tag << 1) | u16::from(revision);
             match offered {
                 // An offer spends the top sequence bit on the sync mode.
@@ -619,7 +690,7 @@ impl<'a> Session<'a> {
         } else {
             (0, (6_000_000 / u32::from(period_ms.max(100))) as u16)
         };
-        let track = (reply_len == BEAT_CONTROL_BYTES)
+        let track = (reply_len >= BEAT_CONTROL_BYTES)
             .then(|| u16::from_be_bytes([response[22], response[23]]));
         // The deck reports its snapshot's age at setup. Use the transfer midpoint
         // as that processing time. A paused deck can still request sync.
@@ -834,6 +905,27 @@ mod tests {
     }
 
     #[test]
+    fn the_decks_get_the_key_of_the_masters_playing_track() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        for id in 1..=2 {
+            decks.decks.insert(id, deck(now, PLAYING));
+            decks.keys.insert(id, (12, 14 + 2 * id as u8));
+        }
+        assert_eq!(decks.master_key(), None); // Two decks play, but none is master.
+        decks.set_master(Some((2, 12)));
+        assert_eq!(decks.master_key(), Some(18));
+
+        decks.keys.insert(2, (11, 18)); // The key of its track before.
+        assert_eq!(decks.master_key(), None);
+        decks.keys.insert(2, (12, 18));
+        decks.decks.get_mut(&2).unwrap().flags = 0;
+        assert_eq!(decks.master_key(), None);
+        decks.set_master(Some((LAN, 1)));
+        assert_eq!(decks.master_key(), None);
+    }
+
+    #[test]
     fn deck_states_report_each_850_but_not_the_lan_master() {
         let now = Instant::now();
         let mut decks = Decks::default();
@@ -998,6 +1090,47 @@ mod tests {
         assert_eq!(decks.master, Some((2, 12)));
         assert_eq!(decks.followers, BTreeSet::from([1]));
         assert_eq!(decks.offered(1, now), Some(true));
+    }
+
+    #[test]
+    fn the_first_deck_to_play_is_the_master() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, 0));
+        decks.decks.insert(2, deck(now, 0));
+        assert_eq!(role(&mut decks, 2, now), 0);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+        // Another deck starting later leaves it the role, with sync on or off.
+        for sync in [0, REQUESTED | BEAT_SYNC] {
+            decks.decks.insert(1, deck(now, PLAYING | sync));
+            role(&mut decks, 1, now);
+            assert_eq!(decks.master, Some((2, 12)));
+        }
+        // It stops: the deck still playing leads. All stop: the next to play.
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, 0));
+        role(&mut decks, 2, now);
+        assert_eq!(decks.master, Some((1, 12)));
+        decks.decks.insert(1, deck(now, 0));
+        role(&mut decks, 1, now);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+    }
+
+    #[test]
+    fn a_track_without_a_beat_grid_does_not_lead() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        let mut plain = deck(now, PLAYING);
+        plain.sample = None;
+        decks.decks.insert(1, plain);
+        role(&mut decks, 1, now);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
     }
 
     #[test]
@@ -1216,5 +1349,24 @@ mod tests {
         let beat = lan_beat(now, 1).map(|beat| LanBeat { player: 3, ..beat });
         decks.set_lan(beat, now);
         assert_ne!(decks.master_revision, revision);
+    }
+
+    #[test]
+    fn master_nudge_is_reported_to_followers_only() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        assert_eq!(decks.master, Some((1, 12)));
+        assert!(!decks.master_nudged(2, now));
+
+        decks.decks.get_mut(&1).unwrap().flags |= MASTER_NUDGE;
+        assert!(decks.master_nudged(2, now));
+        assert!(!decks.master_nudged(1, now), "master does not receive its own nudge");
+        assert!(
+            !decks.master_nudged(2, now + MAX_AGE + Duration::from_millis(1)),
+            "stale nudge expires"
+        );
     }
 }
