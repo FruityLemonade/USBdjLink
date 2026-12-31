@@ -27,6 +27,10 @@ const RESERVED: u64 = 32;
 const FATS: u64 = 2;
 /// FAT32 is recognized by cluster count, so smaller media get free clusters.
 const MIN_CLUSTERS: u64 = 65_600;
+/// Free space behind the files, 64 MiB. The deck writes files of its own (into
+/// the bridge's overlay). On a full volume it looks for room through the whole
+/// FAT, a sector at a time, and its writes and track loads wait or fail.
+const FREE_CLUSTERS: u64 = 2048;
 const EOC: u32 = 0x0fff_ffff;
 const ROOT_CLUSTER: u32 = 2;
 const ATTR_LABEL: u8 = 0x08;
@@ -210,7 +214,7 @@ impl VirtualFat {
             .filter(|file| file.clusters > 0)
             .map(|file| u64::from(file.clusters) - file.size.get_mut().div_ceil(CLUSTER).max(1))
             .sum();
-        let total_clusters = used.max(MIN_CLUSTERS);
+        let total_clusters = (used + FREE_CLUSTERS).max(MIN_CLUSTERS);
         let fat_sectors = ((total_clusters + 2) * 4).div_ceil(SECTOR);
         let total_sectors = RESERVED + FATS * fat_sectors + total_clusters * SECTORS_PER_CLUSTER;
         Self {

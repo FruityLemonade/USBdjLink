@@ -257,9 +257,34 @@ impl Decks {
         // Keep the handoff pending while it still requests sync.
     }
 
-    fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
+    /// With no master anywhere, a playing deck leads: the first one to start, as
+    /// on Pioneer's players. Of several found at once (the bridge has just
+    /// started), one that does not ask to follow. A track without a beat grid
+    /// has no tempo to follow, so it does not lead.
+    fn lead(&mut self, now: Instant) {
         self.update_master(now);
+        if self.master.is_none() {
+            let playing = self
+                .decks
+                .iter()
+                .filter_map(|(&id, deck)| {
+                    let track = deck.track.filter(|&track| deck.playing(track))?;
+                    deck.sample.as_ref()?.at(now)?;
+                    Some((deck.requested(now), id, track))
+                })
+                .min()
+                .map(|(_, id, track)| (id, track));
+            self.set_master(playing);
+        }
+    }
+
+    fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
         let beat_control = reply_len >= BEAT_CONTROL_BYTES;
+        if beat_control {
+            self.lead(now);
+        } else {
+            self.update_master(now);
+        }
         let requested = |id| self.decks.get(&id).is_some_and(|deck| deck.requested(now));
         let wants = requested(id);
         let followers: BTreeSet<u32> = self
@@ -411,18 +436,6 @@ impl Decks {
         track.is_some()
     }
 
-    /// Give the LAN a master to follow: with none anywhere, a playing deck leads.
-    fn lead(&mut self, now: Instant) {
-        self.update_master(now);
-        if self.master.is_none() {
-            let playing = self.decks.iter().find_map(|(&id, deck)| {
-                let track = deck.track.filter(|&track| deck.playing(track))?;
-                deck.sample.as_ref()?.at(now)?;
-                Some((id, track))
-            });
-            self.set_master(playing);
-        }
-    }
 }
 
 /// What one 850 is doing, as LAN decks should see it.
