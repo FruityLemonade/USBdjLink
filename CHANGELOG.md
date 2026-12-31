@@ -4,11 +4,13 @@ All notable changes to USBdjLink are documented in this file.
 
 ## 0.4.1 — 2026-12-31
 
-**The new sync has not run on real hardware yet**, neither on real decks nor with a real Pro DJ Link player. It was checked with emulated CDJ-850s and a simulated network player. Passing the master between two CDJ-850s worked on real decks in 0.2.0, but the code behind it has changed since. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
+Tested on two real CDJ-850s, with the bridge on a Raspberry Pi and CDJ-850 firmware development 1.83, though not every point below was checked on its own. **Not tested yet:** more than two decks in sync, and a real Pro DJ Link player. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
+
+The key marks, nudging the master and the shared History need CDJ-850 firmware normal 1.84 or development 1.85, or later.
 
 ### Added
-- **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks. It needs CDJ-850 firmware development 1.67 or later on both decks, and has only run with emulated decks so far.
-- **Nudging the master:** nudging the jog wheel's rim on the master switches the decks following it in Beat Sync to Tempo Sync. It needs CDJ-850 firmware development 1.77 or normal 1.76, or later, on the decks, and has not run on real decks yet.
+- **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks.
+- **Nudging the master:** nudging the jog wheel's rim on the master switches the decks following it in Beat Sync to Tempo Sync.
 - **Any number of decks in sync:** every deck with sync on follows the master. Before, one deck could follow and the next one showed `PEER SYNC ON`. When the master stops, one playing follower takes over and the others follow it. The decks need no new firmware for it.
 - **Sync with Pro DJ Link players:** with `--lan-deck-address`, the master role passes between the CDJ-850s and the players on the network, with the MASTER button on either side or when the master stops. Each 850 also tells the network which track it has loaded, and the first deck to play becomes master.
 
@@ -22,7 +24,7 @@ All notable changes to USBdjLink are documented in this file.
 - **`E-8306` on tracks with a dash or an accent in the file name:** Linux, on a Raspberry Pi above all, mounts FAT sticks so that it lists characters such as `–`, `é` or `ø` as `?`. The bridge passed that name on, and the deck did not find the track, although it played from the stick directly. The bridge now takes the real names from the stick's `export.pdb`. Two files in one folder whose names differ only in such characters can't be told apart; the bridge says so, and mounting the stick with the option `utf8` helps.
 - **Large drives:** drives served from their files, which on Linux and Windows is every drive, looked completely full to the deck when they held more than about 2 GB. A deck that wanted to store something then searched the whole drive for room, and nothing else loaded meanwhile.
 - A file that cannot be read for a moment is opened again and read up to twice more before the deck gets an error, and the bridge prints which file it was.
-- **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now uses the shared one. It needs CDJ-850 firmware development 1.79 or normal 1.78, or later.
+- **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now uses the shared one.
 - With `--lan-serve` and `--lan-deck-address` together, the bridge could take its own 850 for another player's master.
 
 ## 0.3.0 — 2026-12-30
