@@ -21,7 +21,7 @@ All notable changes to USBdjLink are documented in this file.
 ### Fixed
 - **Tracks that would not load from large drives:** drives served from their files, which on Linux and Windows is every drive, looked completely full to the deck when they held more than about 2 GB. A deck that wanted to store something then searched the whole drive for room, and nothing else loaded meanwhile. This is the likely cause of `E-8305` on tracks that play from the drive directly.
 - A file that cannot be read for a moment is opened again and read up to twice more before the deck gets an error, and the bridge prints which file it was.
-- **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now adds to the shared one. It needs CDJ-850 firmware development 1.79 or normal 1.78, or later.
+- **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now uses the shared one. It needs CDJ-850 firmware development 1.79 or normal 1.78, or later.
 - With `--lan-serve` and `--lan-deck-address` together, the bridge could take its own 850 for another player's master.
 
 ## 0.3.0 — 2026-12-30
