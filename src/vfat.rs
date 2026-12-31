@@ -1125,7 +1125,8 @@ mod tests {
         assert_eq!(count, (0, 2));
     }
 
-    #[cfg(unix)]
+    // macOS refuses a name that is not UTF-8.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_folder_with_garbled_names_serves_the_exports_names() {
         use std::os::unix::ffi::OsStrExt;
