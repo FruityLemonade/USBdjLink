@@ -57,6 +57,7 @@ pub(crate) const BEAT_CONTROL_CAPABILITY: u8 = 4;
 pub(crate) const PERSIST_CAPABILITY: u8 = 8;
 const WAVE_CAPABILITY: u8 = 16;
 const KEY_CAPABILITY: u8 = 32;
+pub(crate) const NUDGE_CAPABILITY: u8 = 64;
 /// Malformed hello replies in a row before the link gives up.
 const BAD_HELLO_RETRIES: u32 = 5;
 const MAX_DRIVES: usize = 8;

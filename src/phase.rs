@@ -15,6 +15,7 @@ const GRANTED: u16 = 0x8000;
 const BUSY: u16 = 0x4000;
 const MASTER: u16 = GRANTED | BUSY;
 const BEAT_CONTROL_BYTES: u8 = 24;
+const NUDGE_CONTROL_BYTES: u8 = 28;
 const REQUESTED: u8 = 1;
 const BEAT_SYNC: u8 = 2;
 const FOLLOWING: u8 = 4;
@@ -23,6 +24,8 @@ const PLAYING: u8 = 8;
 const CLAIM_MASTER: u8 = 16;
 /// The master asks another deck to take over (the same keys on the master).
 const YIELD_MASTER: u8 = 32;
+/// The master nudged its jog rim: followers drop from Beat Sync to Tempo Sync.
+const MASTER_NUDGE: u8 = 64;
 /// How long the old master may take to accept the follower role it is offered.
 const OFFER_LEASE: Duration = Duration::from_secs(1);
 /// The lease starts anew while the new master has no tempo to follow, as during
@@ -30,6 +33,8 @@ const OFFER_LEASE: Duration = Duration::from_secs(1);
 const OFFER_LIMIT: Duration = Duration::from_secs(5);
 /// In a request that offers the follower role: follow in Beat Sync, not Tempo Sync.
 const OFFER_BEAT_SYNC: u16 = 0x8000;
+/// In a 28-byte exchange: the master nudged its jog rim.
+const MASTER_NUDGE_BIT: u16 = 0x4000;
 /// The pseudo-deck that stands for a tempo master on the Pro DJ Link LAN.
 const LAN: u32 = u32::MAX;
 
@@ -198,6 +203,19 @@ impl Decks {
             .map(|offer| offer.beat_sync)
     }
 
+    /// Whether the current master (another deck) recently reported a jog rim nudge.
+    fn master_nudged(&self, id: u32, now: Instant) -> bool {
+        let Some((master, track)) = self.master else {
+            return false;
+        };
+        master != id
+            && self.decks.get(&master).is_some_and(|deck| {
+                deck.playing(track)
+                    && deck.flags & MASTER_NUDGE != 0
+                    && now.saturating_duration_since(deck.seen) <= MAX_AGE
+            })
+    }
+
     fn update_master(&mut self, now: Instant) {
         let Some((id, track)) = self.master else {
             return;
@@ -241,7 +259,7 @@ impl Decks {
 
     fn reference(&mut self, id: u32, now: Instant, reply_len: u8) -> (u16, u16, bool) {
         self.update_master(now);
-        let beat_control = reply_len == BEAT_CONTROL_BYTES;
+        let beat_control = reply_len >= BEAT_CONTROL_BYTES;
         let requested = |id| self.decks.get(&id).is_some_and(|deck| deck.requested(now));
         let wants = requested(id);
         let followers: BTreeSet<u32> = self
@@ -590,21 +608,34 @@ impl<'a> Session<'a> {
 
     pub(crate) fn poll(&mut self, transport: &impl Transport, caps: u8) -> io::Result<()> {
         let start = Instant::now();
-        let reply_len = if caps & crate::link::BEAT_CONTROL_CAPABILITY != 0 {
+        let reply_len = if caps & crate::link::NUDGE_CAPABILITY != 0 {
+            NUDGE_CONTROL_BYTES
+        } else if caps & crate::link::BEAT_CONTROL_CAPABILITY != 0 {
             BEAT_CONTROL_BYTES
         } else if caps & crate::link::TEMPO_SYNC_CAPABILITY != 0 {
             20
         } else {
             16
         };
-        let ((phase, index, revision), offered) = {
+        let ((phase, index, revision), offered, nudged) = {
             let mut decks = self.peers.0.lock().unwrap();
             let reference = decks.reference(self.id, start, reply_len);
-            (reference, decks.offered(self.id, start))
+            (
+                reference,
+                decks.offered(self.id, start),
+                decks.master_nudged(self.id, start),
+            )
         };
         self.tag = self.tag.wrapping_add(1);
         // The longer exchange also carries the master revision in bit 12.
-        let tag = if reply_len == BEAT_CONTROL_BYTES {
+        let tag = if reply_len == NUDGE_CONTROL_BYTES {
+            let seq = ((self.tag & 2) << 2) | ((self.tag & 1) << 1);
+            let tag = seq | u16::from(revision) | if nudged { MASTER_NUDGE_BIT >> 12 } else { 0 };
+            match offered {
+                Some(beat_sync) => tag & 7 | if beat_sync { OFFER_BEAT_SYNC >> 12 } else { 0 },
+                None => tag,
+            }
+        } else if reply_len == BEAT_CONTROL_BYTES {
             let tag = (self.tag << 1) | u16::from(revision);
             match offered {
                 // An offer spends the top sequence bit on the sync mode.
@@ -646,7 +677,7 @@ impl<'a> Session<'a> {
         } else {
             (0, (6_000_000 / u32::from(period_ms.max(100))) as u16)
         };
-        let track = (reply_len == BEAT_CONTROL_BYTES)
+        let track = (reply_len >= BEAT_CONTROL_BYTES)
             .then(|| u16::from_be_bytes([response[22], response[23]]));
         // The deck reports its snapshot's age at setup. Use the transfer midpoint
         // as that processing time. A paused deck can still request sync.
@@ -1264,5 +1295,24 @@ mod tests {
         let beat = lan_beat(now, 1).map(|beat| LanBeat { player: 3, ..beat });
         decks.set_lan(beat, now);
         assert_ne!(decks.master_revision, revision);
+    }
+
+    #[test]
+    fn master_nudge_is_reported_to_followers_only() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, PLAYING | REQUESTED | BEAT_SYNC | FOLLOWING));
+        assert_eq!(role(&mut decks, 2, now), GRANTED);
+        assert_eq!(decks.master, Some((1, 12)));
+        assert!(!decks.master_nudged(2, now));
+
+        decks.decks.get_mut(&1).unwrap().flags |= MASTER_NUDGE;
+        assert!(decks.master_nudged(2, now));
+        assert!(!decks.master_nudged(1, now), "master does not receive its own nudge");
+        assert!(
+            !decks.master_nudged(2, now + MAX_AGE + Duration::from_millis(1)),
+            "stale nudge expires"
+        );
     }
 }
