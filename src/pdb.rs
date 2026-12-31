@@ -15,6 +15,7 @@ use std::io::{self, ErrorKind};
 
 const PAGE: usize = 4096;
 const HEADER: usize = 0x28;
+const TRACKS: u32 = 0;
 const HISTORY_PLAYLISTS: u32 = 11;
 const HISTORY_ENTRIES: u32 = 12;
 const DATA_FLAGS: u8 = 0x24;
@@ -31,6 +32,14 @@ pub(crate) trait PdbFile {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
     fn extend(&mut self, len: u64) -> io::Result<()>;
     fn sync(&self) -> io::Result<()>;
+}
+
+/// A track's audio file: its path as the deck will look it up, such as
+/// `/Contents/Artist/Album/Title.mp3`, and its size when it was exported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrackFile {
+    pub path: String,
+    pub size: u32,
 }
 
 /// The History playlist this bridge run appends to.
@@ -221,6 +230,36 @@ impl<'a, F: PdbFile + ?Sized> Db<'a, F> {
             .into_iter()
             .map(|index| (u64::from(index) * PAGE as u64, self.pages.remove(&index).unwrap()))
             .collect()
+    }
+}
+
+/// Every track's audio file.
+pub(crate) fn track_files<F: PdbFile + ?Sized>(file: &F) -> io::Result<Vec<TrackFile>> {
+    let rows = Db::open(file)?.rows(TRACKS)?;
+    Ok(rows
+        .iter()
+        .filter(|row| row.len() >= 0x88)
+        .filter_map(|row| {
+            // The last of the 21 string offsets.
+            let path = string(row.get(le16(row, 0x5e + 2 * 20) as usize..)?)?;
+            Some(TrackFile { path, size: le32(row, 0x10) })
+        })
+        .collect())
+}
+
+/// A DeviceSQL string: short ASCII, long ASCII, or long little-endian UTF-16.
+fn string(data: &[u8]) -> Option<String> {
+    let kind = *data.first()?;
+    if kind & 1 != 0 {
+        let text = data.get(1..usize::from(kind >> 1))?;
+        return String::from_utf8(text.to_vec()).ok();
+    }
+    let text = data.get(4..usize::from(le16(data.get(..4)?, 1)))?;
+    if kind == 0x90 {
+        let units: Vec<u16> = text.chunks_exact(2).map(|unit| le16(unit, 0)).collect();
+        String::from_utf16(&units).ok()
+    } else {
+        String::from_utf8(text.to_vec()).ok()
     }
 }
 
@@ -482,6 +521,46 @@ pub(crate) mod tests {
                 .copy_from_slice(&index_page(index, kind, candidate));
         }
         data
+    }
+
+    /// An export with only a track table, holding these paths and sizes.
+    pub(crate) fn track_export(tracks: &[(&str, u32)]) -> Vec<u8> {
+        let mut data = vec![0; 3 * PAGE];
+        put32(&mut data, 4, PAGE as u32);
+        put32(&mut data, 8, 1);
+        put32(&mut data, 0x1c + 4, 3);
+        put32(&mut data, 0x1c + 8, 1);
+        put32(&mut data, 0x1c + 12, 2);
+        data[PAGE..2 * PAGE].copy_from_slice(&index_page(1, TRACKS, 2));
+        let page = &mut data[2 * PAGE..];
+        put32(page, 4, 2);
+        put32(page, 0x18, (tracks.len() as u32) << 13 | tracks.len() as u32);
+        page[0x1b] = DATA_FLAGS;
+        let mut at = 0;
+        for (slot, (path, size)) in tracks.iter().enumerate() {
+            let row = &mut page[HEADER + at..];
+            put32(row, 0x10, *size);
+            put16(row, 0x5e + 40, 0x88);
+            let text: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            row[0x88] = 0x90;
+            put16(row, 0x89, text.len() as u16 + 4);
+            row[0x8c..0x8c + text.len()].copy_from_slice(&text);
+            put16(page, PAGE - 6 - 2 * slot, at as u16);
+            page[PAGE - 4] |= 1 << slot;
+            at += row_length(0x8c + text.len());
+        }
+        data
+    }
+
+    #[test]
+    fn track_files_reads_every_kind_of_path() {
+        let data = track_export(&[("/Contents/a – b.mp3", 7), ("/Contents/x.mp3", 9)]);
+        let files = track_files(&MemPdb(data)).unwrap();
+        assert_eq!(files[0], TrackFile { path: "/Contents/a – b.mp3".into(), size: 7 });
+        assert_eq!(files[1], TrackFile { path: "/Contents/x.mp3".into(), size: 9 });
+        assert_eq!(string(b"\x09abc").as_deref(), Some("abc"));
+        assert_eq!(string(b"\x40\x07\x00\x00abc").as_deref(), Some("abc"));
+        assert_eq!(string(b"\x90\xff\x00\x00ab"), None);
     }
 
     fn page(data: &[u8], index: usize) -> &[u8] {

@@ -452,6 +452,87 @@ fn skipped(name: &str) -> bool {
         )
 }
 
+/// A name as text. In a character set that is not UTF-8, each byte outside
+/// ASCII becomes a `?`, as Linux writes a character its set does not have.
+fn readable(name: &std::ffi::OsStr) -> String {
+    match name.to_str() {
+        Some(name) => name.to_owned(),
+        #[cfg(unix)]
+        None => std::os::unix::ffi::OsStrExt::as_bytes(name)
+            .iter()
+            .map(|&byte| if byte.is_ascii() { byte as char } else { '?' })
+            .collect(),
+        #[cfg(not(unix))]
+        None => name.to_string_lossy().replace('\u{fffd}', "?"),
+    }
+}
+
+/// Give files back the names the deck looks for. Linux mounts FAT with a
+/// character set, on a Raspberry Pi plain ASCII unless told otherwise, and
+/// lists every other UTF-16 unit of a name as `?`. The file still opens under
+/// that name, but the deck asks for the path in export.pdb and would answer
+/// `E-8306`. No FAT name holds a real `?`.
+///
+/// Returns how many names were restored, and how many tracks still have none.
+fn restore_names(files: &mut [SourceFile], tracks: &[crate::pdb::TrackFile]) -> (usize, usize) {
+    // Tracks by path length, so each file is held against few of them.
+    let mut known: std::collections::HashMap<usize, Vec<(Vec<u16>, usize)>> = Default::default();
+    for (index, track) in tracks.iter().enumerate() {
+        if !track.path.is_ascii() {
+            let units: Vec<u16> = track.path.encode_utf16().collect();
+            known.entry(units.len()).or_default().push((units, index));
+        }
+    }
+    let same = |shown: u16, unit: u16| {
+        shown == unit
+            || (shown == u16::from(b'?') && unit > 0x7f)
+            || (shown < 0x80
+                && unit < 0x80
+                && (shown as u8).eq_ignore_ascii_case(&(unit as u8)))
+    };
+    let mut found: HashSet<&str> =
+        files.iter().filter(|file| !file.path.is_ascii()).map(|file| file.path.as_str()).collect();
+    let mut names = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        if !file.path.contains('?') {
+            continue;
+        }
+        let shown: Vec<u16> = file.path.encode_utf16().collect();
+        let fits: Vec<_> = known
+            .get(&shown.len())
+            .into_iter()
+            .flatten()
+            .filter(|(units, _)| shown.iter().zip(units).all(|(&a, &b)| same(a, b)))
+            .map(|&(_, track)| &tracks[track])
+            .collect();
+        // Names that look alike all open the same file; its size tells whose
+        // it is. Rather no file than another track's.
+        let first = fits.first().map(|track| track.path.as_str());
+        let name = if fits.iter().all(|track| Some(track.path.as_str()) == first) {
+            first
+        } else {
+            let mut sized = fits.iter().filter(|track| u64::from(track.size) == file.size);
+            sized.next().filter(|_| sized.next().is_none()).map(|track| track.path.as_str())
+        };
+        if let Some(name) = name {
+            if found.insert(name) {
+                names.push((index, name.to_owned()));
+            }
+        }
+    }
+    let missing: HashSet<&str> = tracks
+        .iter()
+        .map(|track| track.path.as_str())
+        .filter(|path| !path.is_ascii() && !found.contains(path))
+        .collect();
+    let missing = missing.len();
+    let restored = names.len();
+    for (index, name) in names {
+        files[index].path = name;
+    }
+    (restored, missing)
+}
+
 impl Folder {
     /// Walk `root` and list its files for [`VirtualFat::new`].
     pub(crate) fn scan(root: &std::path::Path) -> io::Result<(Self, Vec<SourceFile>)> {
@@ -468,9 +549,7 @@ impl Folder {
             };
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
+                let name = readable(&entry.file_name());
                 if skipped(&name) {
                     continue;
                 }
@@ -487,6 +566,28 @@ impl Folder {
                         size: meta.len(),
                     });
                     paths.push(path);
+                }
+            }
+        }
+        if files.iter().any(|file| file.path.contains('?')) {
+            let pdb = crate::link::PDB_PATHS
+                .iter()
+                .find_map(|pdb| std::fs::File::open(root.join(pdb)).ok());
+            if let Some(Ok(tracks)) = pdb.map(|pdb| crate::pdb::track_files(&pdb)) {
+                let (restored, missing) = restore_names(&mut files, &tracks);
+                if restored > 0 {
+                    println!(
+                        "{}: took {restored} file names with special characters from export.pdb",
+                        root.display()
+                    );
+                }
+                if missing > 0 {
+                    eprintln!(
+                        "{}: {missing} tracks with special characters in their file name \
+                         cannot be told apart and will not load (E-8306). Mount the drive \
+                         with the option utf8.",
+                        root.display()
+                    );
                 }
             }
         }
@@ -971,6 +1072,88 @@ mod tests {
         folder.read(0, 8, &mut buf).unwrap();
         assert_eq!(&buf, b"ntent");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn track(path: &str, size: u32) -> crate::pdb::TrackFile {
+        crate::pdb::TrackFile { path: path.to_owned(), size }
+    }
+
+    fn restored(files: &[(&str, u64)], tracks: &[crate::pdb::TrackFile]) -> (Vec<String>, (usize, usize)) {
+        let mut files: Vec<_> = files
+            .iter()
+            .map(|&(path, size)| SourceFile { path: path.to_owned(), size })
+            .collect();
+        let count = restore_names(&mut files, tracks);
+        (files.into_iter().map(|file| file.path).collect(), count)
+    }
+
+    #[test]
+    fn names_shown_with_question_marks_come_from_the_export() {
+        let tracks = [
+            track("/Contents/Sigma/Back/12. Sigma – Blow.mp3", 5),
+            track("/Contents/Plain/One.mp3", 6),
+            // One character outside the BMP is two units, so two marks.
+            track("/Contents/Müller/x 🎧.mp3", 7),
+        ];
+        let (names, count) = restored(
+            &[
+                ("/Contents/Sigma/Back/12. Sigma ? Blow.mp3", 5),
+                ("/Contents/Plain/One.mp3", 6),
+                ("/Contents/M?ller/x ??.mp3", 7),
+                ("/Contents/Other/not in the export ?.mp3", 8),
+            ],
+            &tracks,
+        );
+        assert_eq!(names[0], tracks[0].path);
+        assert_eq!(names[1], tracks[1].path);
+        assert_eq!(names[2], tracks[2].path);
+        assert_eq!(names[3], "/Contents/Other/not in the export ?.mp3");
+        assert_eq!(count, (2, 0));
+    }
+
+    #[test]
+    fn names_that_look_alike_are_told_apart_by_size() {
+        // Linux opens the first of the two under either listing.
+        let tracks = [track("/Contents/é.mp3", 5), track("/Contents/è.mp3", 6)];
+        let (names, count) = restored(&[("/Contents/?.mp3", 6), ("/Contents/?.mp3", 6)], &tracks);
+        assert_eq!(names[0], "/Contents/è.mp3");
+        assert_eq!(names[1], "/Contents/?.mp3");
+        assert_eq!(count, (1, 1));
+        // No size fits: better no track than the wrong one.
+        let (names, count) = restored(&[("/Contents/?.mp3", 9)], &tracks);
+        assert_eq!(names[0], "/Contents/?.mp3");
+        assert_eq!(count, (0, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_with_garbled_names_serves_the_exports_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("usbdjlink-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("PIONEER/rekordbox")).unwrap();
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        std::fs::write(
+            root.join("PIONEER/rekordbox/export.pdb"),
+            crate::pdb::tests::track_export(&[
+                ("/Contents/a – b.mp3", 3),
+                ("/Contents/caf\u{e9}.mp3", 4),
+            ]),
+        )
+        .unwrap();
+        std::fs::write(root.join("Contents/a ? b.mp3"), b"abc").unwrap();
+        // The same mount with iocharset=iso8859-1.
+        std::fs::write(
+            root.join("Contents").join(std::ffi::OsStr::from_bytes(b"caf\xe9.mp3")),
+            b"cafe",
+        )
+        .unwrap();
+        let (folder, files) = Folder::scan(&root).unwrap();
+        let volume =
+            Volume::new(VirtualFat::new("STICK", &files, Box::new(folder))).unwrap();
+        assert_eq!(volume.read_file("Contents/a – b.mp3").unwrap(), b"abc");
+        assert_eq!(volume.read_file("Contents/café.mp3").unwrap(), b"cafe");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

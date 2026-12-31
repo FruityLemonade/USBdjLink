@@ -535,7 +535,7 @@ impl Export {
     }
 }
 
-const PDB_PATHS: [&str; 2] = ["PIONEER/rekordbox/export.pdb", ".PIONEER/rekordbox/export.pdb"];
+pub(crate) const PDB_PATHS: [&str; 2] = ["PIONEER/rekordbox/export.pdb", ".PIONEER/rekordbox/export.pdb"];
 
 fn path_label(path: &Path) -> String {
     path.file_name()
