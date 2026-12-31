@@ -137,6 +137,7 @@ Pick a tempo range on the follower that covers the pitch it needs. For the close
 Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to another playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older, or that a player on the LAN is the master and did not hand the role over.
 
 - **More than two decks**: every deck with sync on follows the master. This has not been tested with three real decks yet.
+- **First deck to play**: while no deck is master, the first one that plays a track with a beat grid takes the role.
 - **Master handoff**: when the master pauses, ends its track or loads another, a playing follower takes over as master at its current speed, and any other followers follow it. If sync is on for the old master, it follows with its next track.
 
 ### Sync with LAN players

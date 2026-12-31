@@ -113,6 +113,21 @@ enum Backing {
     },
 }
 
+/// The Histories this bridge run has written, by drive name, newest last.
+static RECENT_HISTORY: Mutex<Vec<(String, pdb::Session)>> = Mutex::new(Vec::new());
+
+/// A drive that was unplugged during the set goes on in the History it already
+/// has, instead of starting another one.
+fn earlier_history<F: PdbFile + ?Sized>(drive: &str, file: &F) -> pdb::Session {
+    let recent = RECENT_HISTORY.lock().unwrap();
+    recent
+        .iter()
+        .rev()
+        .find(|(name, known)| name == drive && pdb::ends_with(file, known).unwrap_or(false))
+        .map(|(_, known)| known.clone())
+        .unwrap_or_default()
+}
+
 impl Export {
     fn open(path: &Path, name: Option<&str>) -> io::Result<Self> {
         if path.is_dir() {
@@ -211,9 +226,12 @@ impl Export {
     ) -> io::Result<Self> {
         let path = volume.path.clone();
         volume.check()?;
+        let mut metadata = Metadata::default();
         let reserved = PDB_PATHS.iter().find_map(|relative| {
             let mut file = OpenOptions::new().read(true).write(true).open(path.join(relative)).ok()?;
-            Some(pdb::reserve(&mut file))
+            Some(pdb::reserve(&mut file).inspect(|_| {
+                metadata.history_session = earlier_history(&name, &file);
+            }))
         });
         match reserved {
             Some(Ok(true)) => println!("{name}: reserved export.pdb pages for the set's History"),
@@ -231,7 +249,7 @@ impl Export {
             root: Some(path.clone()),
             disk: volume.disk().map(str::to_owned),
             backing: Backing::Mounted { volume, path, fat },
-            metadata: Mutex::default(),
+            metadata: Mutex::new(metadata),
         })
     }
 
@@ -350,7 +368,12 @@ impl Export {
     /// Grow `export.pdb` before any deck mounts it, so History pages already
     /// lie inside the file and later writes never move a FAT cluster.
     fn reserve_history(&self) {
-        match self.with_pdb(|file| pdb::reserve(file)) {
+        let reserved = self.with_pdb(|file| {
+            let grown = pdb::reserve(file)?;
+            self.metadata.lock().unwrap().history_session = earlier_history(&self.name, file);
+            Ok(grown)
+        });
+        match reserved {
             Ok(true) => println!("{}: reserved export.pdb pages for the set's History", self.name),
             Ok(false) => {}
             Err(error) => eprintln!("{}: History will not be saved: {error}", self.name),
@@ -366,6 +389,11 @@ impl Export {
         let mut session = metadata.history_session.clone();
         match self.with_pdb(|file| pdb::append_history(file, &mut session, &pending)) {
             Ok(()) => {
+                let mut recent = RECENT_HISTORY.lock().unwrap();
+                recent.retain(|(name, known)| {
+                    name != &self.name || known.playlist != session.playlist
+                });
+                recent.push((self.name.clone(), session.clone()));
                 metadata.history_saved = metadata.history.len();
                 metadata.history_reported = false;
                 if let Some((_, playlist)) = &session.playlist {
@@ -2036,6 +2064,41 @@ mod tests {
             data.len() as u32
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A drive that is unplugged and comes back during a set.
+    #[test]
+    fn a_drive_that_comes_back_goes_on_in_its_history() {
+        let dir = std::env::temp_dir().join(format!("usbdjlink-history-{}", std::process::id()));
+        let pdb_path = dir.join("export").join(PDB_PATHS[0]);
+        std::fs::create_dir_all(pdb_path.parent().unwrap()).unwrap();
+        let mut database = pdb::tests::fresh_export();
+        database.resize(database.len() + 64 * 4096, 0);
+        std::fs::write(&pdb_path, database).unwrap();
+        // The folder's own FAT32 volume, as a writable image.
+        let folder = Export::open(&dir.join("export"), None).unwrap();
+        let mut start = vec![0; 4 << 20];
+        folder.read(0, &mut start, None).unwrap();
+        let image = dir.join("stick.img");
+        std::fs::write(&image, start).unwrap();
+        let file = OpenOptions::new().write(true).open(&image).unwrap();
+        file.set_len(folder.sectors * SECTOR).unwrap();
+
+        let play = |tracks: &[u32]| {
+            let export = Export::open(&image, Some("Came back")).unwrap();
+            let mut metadata = export.metadata.lock().unwrap();
+            metadata.history = tracks.to_vec();
+            export.save_history(&mut metadata, "A");
+            assert_eq!(metadata.history_saved, tracks.len());
+            let session = metadata.history_session.clone();
+            (session.playlist.unwrap().1, session.entries)
+        };
+        assert_eq!(play(&[5, 9]), ("HISTORY 001".into(), 2));
+        assert_eq!(play(&[7]), ("HISTORY 001".into(), 3));
+        // As after a restart of the bridge.
+        RECENT_HISTORY.lock().unwrap().retain(|(name, _)| name != "Came back");
+        assert_eq!(play(&[8]), ("HISTORY 002".into(), 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Saves cues to a mounted stick (exFAT or Mac OS Extended on macOS) holding the

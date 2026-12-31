@@ -38,6 +38,8 @@ pub(crate) trait PdbFile {
 pub(crate) struct Session {
     pub playlist: Option<(u32, String)>,
     pub entries: u32,
+    /// The track of the last entry.
+    pub last: u32,
 }
 
 struct Table {
@@ -317,6 +319,27 @@ pub(crate) fn reserve<F: PdbFile + ?Sized>(file: &mut F) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Whether the export's newest History is the one `session` wrote, untouched.
+pub(crate) fn ends_with<F: PdbFile + ?Sized>(file: &F, session: &Session) -> io::Result<bool> {
+    let Some((id, name)) = &session.playlist else {
+        return Ok(false);
+    };
+    let mut db = Db::open(file)?;
+    let playlists = db.rows(HISTORY_PLAYLISTS)?;
+    let newest = playlists
+        .iter()
+        .filter(|row| row.len() > 4)
+        .max_by_key(|row| text(&row[4..]).as_deref().and_then(history_number));
+    if !newest.is_some_and(|row| le32(row, 0) == *id && text(&row[4..]).as_ref() == Some(name)) {
+        return Ok(false);
+    }
+    let entries = db.rows(HISTORY_ENTRIES)?;
+    let mine: Vec<_> =
+        entries.iter().filter(|row| row.len() >= 12 && le32(row, 4) == *id).collect();
+    Ok(mine.len() == session.entries as usize
+        && mine.last().is_some_and(|row| le32(row, 0) == session.last))
+}
+
 /// Append plays to this run's History playlist, creating it on the first play.
 /// Nothing is written unless every page fits; `session` changes only on success.
 pub(crate) fn append_history<F: PdbFile + ?Sized>(
@@ -347,6 +370,7 @@ pub(crate) fn append_history<F: PdbFile + ?Sized>(
             next.entries = 0;
         }
         next.entries += 1;
+        next.last = track;
         let playlist = next.playlist.as_ref().unwrap().0;
         let mut row = Vec::with_capacity(12);
         for word in [track, playlist, next.entries] {
@@ -518,7 +542,25 @@ pub(crate) mod tests {
         assert_eq!(le32(entry, 0x10), 21);
         assert_eq!(&entry[0x28..0x34], &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
 
-        assert_eq!(session, Session { playlist: Some((1, "HISTORY 001".into())), entries: 1 });
+        assert_eq!(session, Session { playlist: Some((1, "HISTORY 001".into())), entries: 1, last: 1 });
+    }
+
+    #[test]
+    fn a_history_is_only_taken_up_again_when_it_is_the_newest_and_untouched() {
+        let mut file = MemPdb(fresh_export());
+        let mut session = Session::default();
+        assert!(!ends_with(&file, &session).unwrap());
+        append_history(&mut file, &mut session, &[7, 3]).unwrap();
+        assert!(ends_with(&file, &session).unwrap());
+        // Another drive of the same name with a History as long.
+        let mut other = MemPdb(fresh_export());
+        append_history(&mut other, &mut Session::default(), &[7, 4]).unwrap();
+        assert!(!ends_with(&other, &session).unwrap());
+        // A deck or rekordbox has added to it, or begun a newer one.
+        append_history(&mut file, &mut session.clone(), &[9]).unwrap();
+        assert!(!ends_with(&file, &session).unwrap());
+        append_history(&mut file, &mut Session::default(), &[7, 3]).unwrap();
+        assert!(!ends_with(&file, &session).unwrap());
     }
 
     #[test]

@@ -11,6 +11,8 @@ const PATH_UNITS: usize = 64;
 const PATH_OFFSET: usize = (1 + 3 + CUE_WORDS + 1 + MAX_CUES * CUE_WORDS) * 4;
 const TAG_CURSOR: usize = PATH_OFFSET / 4 + PATH_UNITS / 2;
 const TAG_RESPONSE: usize = 1 + PLAYED_PAGE + 2 + MAX_CUES * CUE_WORDS;
+/// The ID of the History playlist the bridge writes, after the Tag List page.
+const HISTORY_RESPONSE: usize = TAG_RESPONSE + 1 + TAG_PAGE;
 const TAG_PAGE: usize = 16;
 const MAX_TAG_EVENTS: usize = 65536;
 /// Marks a Tag List event as a removal.
@@ -84,6 +86,9 @@ impl Metadata {
         let start = (request[TAG_CURSOR] as usize).min(self.tag_events.len());
         let page = &self.tag_events[start..(start + TAG_PAGE).min(self.tag_events.len())];
         response[TAG_RESPONSE] = page.len() as u32;
+        // A deck that finds this playlist on the drive adds its plays to it.
+        response[HISTORY_RESPONSE] =
+            self.history_session.playlist.as_ref().map_or(0, |&(id, _)| id);
         response[TAG_RESPONSE + 1..TAG_RESPONSE + 1 + page.len()].copy_from_slice(page);
         if let Some(cues) = self.cues.get(&query) {
             response[17] = cues.revision;
@@ -327,6 +332,18 @@ mod tests {
         assert_eq!(tag(&mut metadata, &mut 0, 0, 0, 0, 0), (1..=16).collect::<Vec<_>>());
         assert_eq!(tag(&mut metadata, &mut 0, 0, 0, 0, 16), [17, 18, 19, 20]);
         assert_eq!(tag(&mut metadata, &mut 0, 0, 0, 0, 99), []);
+    }
+
+    #[test]
+    fn decks_are_told_which_history_the_bridge_writes() {
+        let mut metadata = Metadata::default();
+        let told = |metadata: &mut Metadata| {
+            let (response, _) = metadata.exchange(0, &[0; BYTES], &mut Default::default());
+            u32::from_be_bytes(response[424..428].try_into().unwrap())
+        };
+        assert_eq!(told(&mut metadata), 0);
+        metadata.history_session.playlist = Some((4, "HISTORY 004".into()));
+        assert_eq!(told(&mut metadata), 4);
     }
 
     #[test]

@@ -124,7 +124,7 @@ Build an emulator flash with the `usbb_link` mod and its payload map:
     usbb_link_display usbb_phase_display usbb_phase_tx \
     usbb_tempo_keys usbb_tempo_pitch usbb_tempo_display usbb_master_led usbb_tempo_flash \
     usbb_save_cue usbb_delete_cue usbb_store_memory_cue \
-    usbb_remove_memory_cue usbb_remove_legacy_cue usbb_record_history usbb_prepare_toggle
+    usbb_remove_memory_cue usbb_remove_legacy_cue usbb_create_history usbb_record_history usbb_prepare_toggle
   python3 mods/payloadbuild.py /tmp/usbb_link_payload.bin usbb_link
 )
 cargo build --locked

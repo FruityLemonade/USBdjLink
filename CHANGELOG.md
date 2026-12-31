@@ -2,20 +2,26 @@
 
 All notable changes to USBdjLink are documented in this file.
 
-## 0.4.1 — 2026-12-30
+## 0.4.1 — 2026-12-31
 
 **The new sync has not run on real hardware yet**, neither on real decks nor with a real Pro DJ Link player. It was checked with emulated CDJ-850s and a simulated network player. Passing the master between two CDJ-850s worked on real decks in 0.2.0, but the code behind it has changed since. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
 
 ### Added
 - **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks. It needs CDJ-850 firmware development 1.67 or later on both decks, and has only run with emulated decks so far.
+- **Nudging the master:** nudging the jog wheel's rim on the master switches the decks following it in Beat Sync to Tempo Sync. It needs CDJ-850 firmware development 1.77 or normal 1.76, or later, on the decks, and has not run on real decks yet.
 - **Any number of decks in sync:** every deck with sync on follows the master. Before, one deck could follow and the next one showed `PEER SYNC ON`. When the master stops, one playing follower takes over and the others follow it. The decks need no new firmware for it.
 - **Sync with Pro DJ Link players:** with `--lan-deck-address`, the master role passes between the CDJ-850s and the players on the network, with the MASTER button on either side or when the master stops. Each 850 also tells the network which track it has loaded, and the first deck to play becomes master.
 
 ### Changed
+- **The first deck to play becomes master**, also between two CDJ-850s with no network player. Before, there was no master until someone set one or a deck asked to sync.
+- **One History per set and drive:** a drive that is unplugged and plugged in again goes on in the `HISTORY nnn` it already has. Restarting the bridge still begins a new one.
 - `--lan-deck-address` alone is enough to follow a master on the network; `--lan-serve` is no longer needed for that.
 - An address for `--lan-deck-address` has to be lower than the computer's own. With a higher one the 850 could never get a player number; the bridge now says so.
 
 ### Fixed
+- **Tracks that would not load from large drives:** drives served from their files, which on Linux and Windows is every drive, looked completely full to the deck when they held more than about 2 GB. A deck that wanted to store something then searched the whole drive for room, and nothing else loaded meanwhile. This is the likely cause of `E-8305` on tracks that play from the drive directly.
+- A file that cannot be read for a moment is opened again and read up to twice more before the deck gets an error, and the bridge prints which file it was.
+- **The same History twice:** a deck that joined after another had played listed the shared `HISTORY nnn` and one of its own with the same tracks. It now adds to the shared one. It needs CDJ-850 firmware development 1.79 or normal 1.78, or later.
 - With `--lan-serve` and `--lan-deck-address` together, the bridge could take its own 850 for another player's master.
 
 ## 0.3.0 — 2026-12-30
