@@ -22,7 +22,7 @@ It has two halves:
 
 ## What you need
 
-- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.61 or development 1.60; both include the link). A CDJ-350 works too, in the emulator so far, with the Experimental build 1.25 or later from the [CDJ-350 patcher](https://fruitylemonade.github.io/cdj-350-mods/).
+- A Pioneer CDJ-850 running custom firmware from the [CDJ-850 patcher](https://fruitylemonade.github.io/cdj-850-mods/) (normal 1.65 or development 1.66; both include the link). Builds 1.60 and 1.61 work too, without the features marked below. A CDJ-350 works too, in the emulator so far, with the Experimental build 1.25 or later from the [CDJ-350 patcher](https://fruitylemonade.github.io/cdj-350-mods/).
 - A USB A-to-B cable for each deck (a printer-style cable).
 - A computer with macOS, Linux or Windows.
 - A rekordbox **Device Library** export, the kind rekordbox writes to a USB stick: its root holds `PIONEER/rekordbox/export.pdb`, the analysis files and the music. It can be on a stick plugged into the computer, in a folder, or in a disk image.
@@ -108,25 +108,31 @@ Connect every CDJ-850 to the same computer and press **USB+PC** on each. One bri
 
 - **Memory cues and loops** saved with **MEMORY** or removed with **DELETE** show up on the other decks straight away, and are written to the track's analysis file on the stick, the same way a CDJ-850 saves them on its top port. You see them later on USB-A or in rekordbox. Hot cues are not changed.
 - **Tag List**: one list per export, shared live, as linked NXS2 players do. Like the stock list it is cleared when the bridge stops. Adding a whole folder with one press is not shared yet.
-- **History**: each deck keeps its own, as usual, and the bridge also writes one History for the whole set, in play order across all decks, to the export as a `HISTORY nnn` playlist that rekordbox can import.
+- **History**: the bridge writes one History for the whole set, in play order across all decks, to the export as a `HISTORY nnn` playlist that rekordbox can import. With CDJ-850 firmware 1.65 (normal) or 1.66 (development), or later, the decks use that one too. With older firmware each deck also keeps its own.
 - **Played markers** (`*` in the browser, with the Browse mod) are shared for the session.
 
 On a read-only source these edits stay in the bridge's memory, and it prints a warning.
 
 ### Beat phase meter
 
-Press **INFO** and turn the rotary selector to **Page 2**. The bottom row shows two bars of your deck's beat grid, scrolling; the red strip below it shows the other deck's. Wider markers are downbeats, and the centre tick is the current moment. The red strip clears if the other deck pauses. **UTILITY → PHASE METER** turns the page on or off. It only shows in USB link mode; when you play from a stick, the INFO pages are the stock ones.
+Press **INFO**, then push the rotary selector to open the phase meter, and push it again to go back to the waveform. The first row shows the sync status, the second the other deck's beats and the third your deck's, two bars at a time. Wider markers are downbeats, and the centre mark is the current moment. The other deck's beats clear if it pauses. **UTILITY → PHASE METER** turns it on or off. It only shows in USB link mode.
+
+With CDJ-850 firmware before 1.65, turn the rotary selector to **Page 2** instead: your deck's beats are in the bottom row, the other deck's on the red strip below it. The CDJ-350 has its own version of the meter.
+
+### Key marks
+
+With CDJ-850 firmware 1.65 (normal) or 1.66 (development), or later, the track list puts a `!` in front of every key that mixes with the track on the master deck: the same Camelot number, one up or down, or the other letter. It goes by the keys you hear, so with **MASTER TEMPO** off the tempo counts. While no deck is master there are no marks.
 
 ### Beat Sync and Tempo Sync
 
 Hold **BEAT SELECT** and tap **TEMPO** on the deck you want to follow the other (CDJ-350: hold **BPM LOCK** and tap **TEMPO RANGE**). It works like **SYNC** on Pioneer DJ's own players: press once for Beat Sync, press again to switch sync off.
 
-- **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. INFO Page 2 shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; Page 2 shows each deck's downbeats.
-- **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. INFO Page 2 shows `TEMPO SYNC`. To lock the beats again, switch sync off and on.
+- **Beat Sync** jumps to the nearest beat that matches the master's beat phase, then keeps the beats locked with small speed corrections. The phase meter shows `BEAT ALIGN`, then `BEAT SYNC` once locked. Bars can still differ; the meter shows each deck's downbeats.
+- **Nudging the jog** drops to **Tempo Sync**: only the tempo stays matched, and your adjustment is kept. The phase meter shows `TEMPO SYNC`. To lock the beats again, switch sync off and on. Nudging the master does the same to the decks that follow it, with CDJ-850 firmware 1.65 (normal) or 1.66 (development), or later.
 - **The tempo fader** has no effect while sync is on. When sync ends, the deck holds the speed (`MATCH FADER`) until you move the fader across it.
-- **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. If the track has no beat grid or is outside the tempo range, the deck says so, and the track after it can sync again. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
+- **Sync stays on for the next track.** The deck waits (`SYNC WAIT`) and follows in Beat Sync as soon as the new track is loaded and the other deck plays. A track without a beat grid or outside the tempo range does not sync; the track after it can. A deck that is already playing on its own is not pulled to a deck started later; press **BEAT SELECT + TEMPO** for that. Switching the deck off clears the setting.
 
-With CDJ-850 firmware development 1.83 or normal 1.82, or later, switching sync on also picks the smallest tempo range that reaches the master. With older firmware, and on the CDJ-350, pick a range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
+With CDJ-850 firmware 1.65 (normal) or 1.66 (development), or later, the INFO screen shows `SYNC`, `MASTR` or `OFF` below the BPM, and switching sync on picks the smallest tempo range that reaches the master. **WIDE** counts too, so a 174 BPM track follows an 87 BPM master at half speed. With older firmware, and on the CDJ-350, pick a range on the follower that covers the pitch it needs. For the closest sync, install the same patcher build on both decks.
 
 - **Off-beat jumps** (an off-beat hot cue, a loop that is not a whole number of beats, a loop exit, **REV** or a scratch) also switch to Tempo Sync. Whole-beat jumps, such as quantized hot cues and whole-beat loops, keep Beat Sync.
 - **Cueing, scratching, reverse and loops** pause the correction until normal playback resumes.
@@ -134,7 +140,7 @@ With CDJ-850 firmware development 1.83 or normal 1.82, or later, switching sync 
 
 ### Choose the master
 
-Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master (`SYNC MASTER`). Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to another playing deck. This needs matching versions of the bridge and the deck firmware; `MASTER REFUSED` means that the bridge is older, or that a player on the LAN is the master and did not hand the role over.
+Hold **BEAT SELECT** (CDJ-350: **BPM LOCK**) and tap **MASTER TEMPO** on a playing deck to make it the master. Master Tempo itself does not change. While a deck is the sync master its **PC** button is lit next to **USB**; the other deck lights only **USB**. If the deck was following, the two swap places: the old master now follows it in the same sync mode, without a jump. On the master itself, the same keys pass the role to another playing deck. This needs matching versions of the bridge and the deck firmware. If the deck does not become master (older firmware shows `MASTER REFUSED`), the bridge is older, or a player on the LAN is the master and did not hand the role over.
 
 - **More than two decks**: every deck with sync on follows the master. This has not been tested with three real decks yet.
 - **First deck to play**: while no deck is master, the first one that plays a track with a beat grid takes the role.

@@ -4,9 +4,9 @@ All notable changes to USBdjLink are documented in this file.
 
 ## 0.4.1 — 2026-12-31
 
-Tested on two real CDJ-850s, with the bridge on a Raspberry Pi and CDJ-850 firmware development 1.83, though not every point below was checked on its own. **Not tested yet:** more than two decks in sync, and a real Pro DJ Link player. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
+Tested on two real CDJ-850s, with the bridge on a Raspberry Pi, though not every point below was checked on its own. **Not tested yet:** more than two decks in sync, and a real Pro DJ Link player. If something is off, go back to [0.3.0](https://github.com/FruityLemonade/USBdjLink/releases/tag/v0.3.0) and please open an issue.
 
-The key marks, nudging the master and the shared History need CDJ-850 firmware normal 1.84 or development 1.85, or later.
+The key marks, nudging the master and the shared History need CDJ-850 firmware **1.65** (normal) or **1.66** (development), or later. With older firmware the bridge works as before.
 
 ### Added
 - **Key marks in the track list:** the bridge tells each deck the key of the track on the master deck, so the CDJ-850 can mark the tracks that mix with it. With MASTER TEMPO off, the shift from the tempo counts. While no deck is master, there are no marks.
