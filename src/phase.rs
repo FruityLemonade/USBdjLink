@@ -1093,6 +1093,47 @@ mod tests {
     }
 
     #[test]
+    fn the_first_deck_to_play_is_the_master() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        decks.decks.insert(1, deck(now, 0));
+        decks.decks.insert(2, deck(now, 0));
+        assert_eq!(role(&mut decks, 2, now), 0);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+        // Another deck starting later leaves it the role, with sync on or off.
+        for sync in [0, REQUESTED | BEAT_SYNC] {
+            decks.decks.insert(1, deck(now, PLAYING | sync));
+            role(&mut decks, 1, now);
+            assert_eq!(decks.master, Some((2, 12)));
+        }
+        // It stops: the deck still playing leads. All stop: the next to play.
+        decks.decks.insert(1, deck(now, PLAYING));
+        decks.decks.insert(2, deck(now, 0));
+        role(&mut decks, 2, now);
+        assert_eq!(decks.master, Some((1, 12)));
+        decks.decks.insert(1, deck(now, 0));
+        role(&mut decks, 1, now);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+    }
+
+    #[test]
+    fn a_track_without_a_beat_grid_does_not_lead() {
+        let now = Instant::now();
+        let mut decks = Decks::default();
+        let mut plain = deck(now, PLAYING);
+        plain.sample = None;
+        decks.decks.insert(1, plain);
+        role(&mut decks, 1, now);
+        assert_eq!(decks.master, None);
+        decks.decks.insert(2, deck(now, PLAYING));
+        assert_eq!(role(&mut decks, 2, now), MASTER);
+    }
+
+    #[test]
     fn a_claim_needs_a_playing_deck_and_no_lan_master() {
         let now = Instant::now();
         let mut decks = Decks::default();

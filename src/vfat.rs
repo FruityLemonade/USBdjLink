@@ -430,6 +430,10 @@ impl BlockDevice for VirtualFat {
     }
 }
 
+/// How often a failed read is tried again, and the pause before each try.
+const READ_RETRIES: u32 = 2;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Files under a local folder, read live from disk.
 pub(crate) struct Folder {
     paths: Vec<std::path::PathBuf>,
@@ -494,8 +498,8 @@ impl Folder {
     }
 }
 
-impl FileSource for Folder {
-    fn read(&self, index: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+impl Folder {
+    fn read_open(&self, index: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         use crate::pio::FileAt;
         let mut open = self.open.lock().unwrap();
         if !open.contains_key(&index) {
@@ -505,6 +509,30 @@ impl FileSource for Folder {
             open.insert(index, std::fs::File::open(&self.paths[index])?);
         }
         open[&index].read_exact_at(buf, offset)
+    }
+}
+
+impl FileSource for Folder {
+    fn read(&self, index: usize, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut error = match self.read_open(index, offset, buf) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // One failed read is enough for the deck to refuse a track, so a file
+        // that cannot be read for a moment is opened afresh and read again.
+        for _ in 0..READ_RETRIES {
+            self.reopen(index);
+            std::thread::sleep(READ_PAUSE);
+            match self.read_open(index, offset, buf) {
+                Ok(()) => return Ok(()),
+                Err(again) => error = again,
+            }
+        }
+        self.reopen(index);
+        Err(io::Error::new(
+            error.kind(),
+            format!("{} at byte {offset}: {error}", self.paths[index].display()),
+        ))
     }
 
     fn reopen(&self, index: usize) {
@@ -894,6 +922,54 @@ mod tests {
         let err = fat.resize(name, 2 * CLUSTER + 1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fat.resize("PIONEER/nothing.DAT", 1).unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The deck writes files of its own; without a free cluster it searches the
+    /// whole FAT each time.
+    #[test]
+    fn a_large_library_leaves_free_space_where_the_deck_looks_first() {
+        struct Empty;
+        impl FileSource for Empty {
+            fn read(&self, _: usize, _: u64, buf: &mut [u8]) -> io::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+        }
+        let files: Vec<SourceFile> = (0..3)
+            .map(|n| SourceFile { path: format!("/{n}.wav"), size: 3 << 30 })
+            .collect();
+        let fat = VirtualFat::new("BIG", &files, Box::new(Empty));
+        let mut info = [0; SECTOR as usize];
+        fat.read_sectors(1, &mut info).unwrap();
+        let word = |at: usize| u32::from_le_bytes(info[at..at + 4].try_into().unwrap());
+        let (free, next) = (word(488), u64::from(word(492)));
+        assert!(u64::from(free) >= FREE_CLUSTERS);
+        let mut table = [0; SECTOR as usize];
+        fat.read_sectors(RESERVED + next / 128, &mut table).unwrap();
+        let at = (next % 128 * 4) as usize;
+        assert_eq!(table[at..at + 4], [0; 4]);
+        assert!(next + FREE_CLUSTERS <= fat.total_clusters + 2);
+    }
+
+    #[test]
+    fn a_failed_read_opens_the_file_again() {
+        let dir = std::env::temp_dir().join(format!("usbdjlink-reread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let song = dir.join("song.mp3");
+        std::fs::write(&song, b"first version").unwrap();
+        let (folder, _) = Folder::scan(&dir).unwrap();
+        let mut buf = [0; 5];
+        folder.read(0, 8, &mut buf).unwrap();
+        // The open file ends early now, while a good one has taken its place.
+        std::fs::OpenOptions::new().write(true).open(&song).unwrap().set_len(3).unwrap();
+        let error = folder.read(0, 8, &mut buf).unwrap_err();
+        assert!(error.to_string().contains("song.mp3"));
+        folder.read(0, 0, &mut buf[..3]).unwrap();
+        std::fs::write(dir.join("new"), b"other content").unwrap();
+        std::fs::rename(dir.join("new"), &song).unwrap();
+        folder.read(0, 8, &mut buf).unwrap();
+        assert_eq!(&buf, b"ntent");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

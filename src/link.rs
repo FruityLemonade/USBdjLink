@@ -1286,12 +1286,10 @@ fn serve_request(
                 return reply(relay, ep, request.handle, EIO, &[]);
             }
             let mut data = vec![0; request.length as usize];
-            if export
-                .unwrap()
-                .read(first, &mut data, player.overlays.get(&drive))
-                .is_err()
-            {
+            let export = export.unwrap();
+            if let Err(error) = export.read(first, &mut data, player.overlays.get(&drive)) {
                 stats.errors += 1;
+                eprintln!("{name}: cannot read {}: {error}", export.name);
                 return reply(relay, ep, request.handle, EIO, &[]);
             }
             stats.read_bytes += data.len() as u64;
